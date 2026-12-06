@@ -218,11 +218,8 @@ def apply_japanese_corrections(json_path, corrections):
         with open(json_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
 
-        title = data.get('name', 'restored')
-        max_chars = data.get('chunk', 5000)
-        out = state.get('minedown_setting_src', './out/')
-        safe = re.sub(r'[\\/:*?"<>|]', '_', title).strip()
-        ai_dir = os.path.join(out, "trs", f'ai_down_{safe}_{max_chars}')
+        from trans.trans_ai.change_translator import find_json_backup_dir
+        ai_dir = find_json_backup_dir(json_path, data)
 
         grouped = {}
         for corr in corrections:
@@ -254,7 +251,7 @@ def apply_japanese_corrections(json_path, corrections):
             updated_chunk_text = ''.join(lines)
             data[chunk_key] = updated_chunk_text
 
-            if os.path.exists(ai_dir):
+            if ai_dir:
                 try:
                     display_idx = int(chunk_key) + 1
                     chunk_file = f'{ai_dir}/{display_idx}.txt'
@@ -422,7 +419,8 @@ def save_translation_json(
     raw=False,
     br_start=0,
     thinking_budget=None,
-    ai_target=None
+    ai_target=None,
+    backup_dir=None
 ):
     data = {}
     count = max(
@@ -448,6 +446,8 @@ def save_translation_json(
         data['thinking_budget'] = thinking_budget
     if ai_target is not None:
         data['ai_target'] = int(ai_target)
+    if backup_dir:
+        data['backup_dir'] = os.path.basename(os.path.normpath(backup_dir))
 
     with open(file_path, 'w', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False, indent=4)

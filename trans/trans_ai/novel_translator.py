@@ -421,7 +421,8 @@ async def _TransAi_Multi_async(
                         source_text=clean_source,
                         orig_text=orig_text,
                         check_disk_cache=False,
-                        on_error='json'
+                        on_error='json',
+                        fallback_text=trans_text
                     ))
                 else:
                     clean_trans = str(trans_text).replace("%'%", '"').replace('\\\n', '\n')

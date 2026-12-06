@@ -4,7 +4,7 @@ import os
 from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QTabWidget, QWidget, QLineEdit, QComboBox, QSizePolicy, QFileDialog, QMessageBox, QScrollArea, QFrame
+    QTabWidget, QWidget, QLineEdit, QComboBox, QSizePolicy, QFileDialog, QMessageBox, QScrollArea, QFrame, QDialog
 )
 from ai import AiRoute, AiTarget
 from system.load_save import load_data, save_data
@@ -477,10 +477,35 @@ class SettingsPanel(QTabWidget):
 
             self.log_requested.emit(f"일본어 검사: {len(items)}개 블록 검출 완료 ({criteria_desc}). 검사 창을 엽니다.")
             dialog = check_jp.JapaneseCheckDialog(result, self)
-            dialog.exec()
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self._rebuild_epub_after_inspection(json_path)
         except Exception as e:
             self.log_requested.emit(f"일본어 검사 실패: {e}")
             QMessageBox.critical(self, '검사 실패', f"일본어 검사 중 오류가 발생했습니다: {e}")
+
+    def _rebuild_epub_after_inspection(self, json_path):
+        worker = getattr(self, '_inspect_epub_worker', None)
+        if worker is not None and worker.isRunning():
+            self._inspect_epub_pending = json_path
+            return
+        from .chunk_log_ui import EpubRebuildWorker
+        self._inspect_epub_pending = None
+        self.log_requested.emit(f"일본어 수정 내용으로 EPUB을 다시 만드는 중: {os.path.basename(json_path)}")
+        worker = EpubRebuildWorker([json_path])
+        worker.finished_signal.connect(self._on_inspection_epub_rebuilt)
+        self._inspect_epub_worker = worker
+        worker.start()
+
+    def _on_inspection_epub_rebuilt(self, ok, msg):
+        self._inspect_epub_worker = None
+        if ok:
+            self.log_requested.emit("일본어 수정 내용으로 EPUB을 다시 만들었습니다.")
+        else:
+            self.log_requested.emit(f"EPUB 재생성 실패: {msg}")
+            QMessageBox.warning(self, 'EPUB 재생성 실패', f"일본어 수정은 저장됐지만 EPUB을 다시 만들지 못했습니다.\n{msg}")
+        pending = getattr(self, '_inspect_epub_pending', None)
+        if pending:
+            self._rebuild_epub_after_inspection(pending)
 
     def set_dictionary_titles(self, titles_info, on_open_callback):
         self.dictionary_rows = {}

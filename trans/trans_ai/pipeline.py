@@ -6,13 +6,13 @@ from trans.prompt_sanitizer import get_safety_settings
 from trans.trans_ai_utils import save_translation_json, save_translation_txt
 from . import config
 from .config import ForceStopException
-from .chunk_utils import _is_stopped, prepare_output_paths
+from .chunk_utils import _is_stopped, prepare_output_paths, check_cached_chunk, load_json_originals, write_chunk_source, apply_chunk_file_edits
 from .chunk_translator import translate_chunk_safe_async
 from .runner import run_worker_pool
 
 
 class TranslationItem:
-    def __init__(self, idx, source_text=None, orig_text=None, pre_translated=None, check_disk_cache=False, on_error='novel', log_extra=None):
+    def __init__(self, idx, source_text=None, orig_text=None, pre_translated=None, check_disk_cache=False, on_error='novel', log_extra=None, fallback_text=None):
         self.idx = idx
         self.source_text = source_text
         self.orig_text = orig_text if orig_text is not None else (source_text or '')
@@ -20,6 +20,7 @@ class TranslationItem:
         self.check_disk_cache = check_disk_cache
         self.on_error = on_error
         self.log_extra = log_extra
+        self.fallback_text = fallback_text
 
 
 async def run_translation_batch(
@@ -41,6 +42,7 @@ async def run_translation_batch(
     chunk_callback=None
 ):
     out, safe, ai_dir = prepare_output_paths(title, max_chars)
+    json_originals = load_json_originals(json_path) if any(it.check_disk_cache for it in items) else {}
     safety_settings = get_safety_settings()
     config.load_target_pools()
 
@@ -96,11 +98,10 @@ async def run_translation_batch(
 
         file_path = f'{ai_dir}/{item.idx}.txt'
 
-        if item.check_disk_cache and os.path.exists(file_path):
+        if item.check_disk_cache:
             try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    saved_text = f.read()
-                if saved_text and not saved_text.startswith('[번역 실패'):
+                saved_text, stale_reason = check_cached_chunk(ai_dir, item.idx, item.orig_text, json_originals)
+                if saved_text:
                     skip_msg = f'[{item.idx}/{total_items}] [{worker.model_name}] 이미 저장된 파일 존재 → 건너뜀'
                     if log_callback and not (check_i and check_i()):
                         log_callback(skip_msg)
@@ -113,6 +114,8 @@ async def run_translation_batch(
                         if progress_callback and not (check_i and check_i()):
                             progress_callback(completed_count, total_items, f'{completed_count}/{total_items} 청크 완료')
                     return
+                if stale_reason and log_callback and not (check_i and check_i()):
+                    log_callback(f'[{item.idx}/{total_items}] [{worker.model_name}] 기존 백업 파일을 쓰지 않음({stale_reason}) → 다시 번역')
             except Exception:
                 pass
 
@@ -165,6 +168,7 @@ async def run_translation_batch(
             try:
                 with open(file_path, 'w', encoding='utf-8') as f:
                     f.write(result_text)
+                write_chunk_source(ai_dir, item.idx, item.orig_text)
             except Exception as save_err:
                 if log_callback and not (check_i and check_i()):
                     log_callback(f'[{item.idx}번 청크] 파일 저장 실패: {save_err}')
@@ -215,10 +219,19 @@ error 청크 next
                 except Exception:
                     pass
             else:
-                result_text = item.source_text
+                fb = item.fallback_text
+                if isinstance(fb, str) and fb and not fb.startswith('[번역 실패'):
+                    result_text = fb
+                    keep_msg = f' └ [{item.idx}번 청크] 기존 번역을 유지합니다.'
+                else:
+                    result_text = item.source_text
+                    keep_msg = f' └ [{item.idx}번 청크] 기존 번역이 없어 원문을 넣습니다.'
+                if log_callback and not (check_i and check_i()):
+                    log_callback(keep_msg)
                 try:
                     with open(file_path, 'w', encoding='utf-8') as f_out:
                         f_out.write(result_text)
+                    write_chunk_source(ai_dir, item.idx, item.orig_text)
                 except Exception:
                     pass
                 async with lock:
@@ -252,13 +265,18 @@ error 청크 next
 
     _is_stopped(check, check_i)
 
+    edited = apply_chunk_file_edits(ai_dir, items, translated_parts)
+    if edited and log_callback and not (check_i and check_i()):
+        log_callback(f'번역 중에 수정된 청크 {edited}개를 반영해 저장합니다.')
+
     json_saved = False
     try:
         first_br = workers[0].br_start if workers else 0
         first_tb = workers[0].thinking_budget if workers else None
         save_translation_json(
             translated_parts, original_chunks, max_chars, json_title, json_path,
-            raw=raw, br_start=first_br, thinking_budget=first_tb
+            raw=raw, br_start=first_br, thinking_budget=first_tb,
+            backup_dir=ai_dir
         )
         json_saved = True
     except Exception as e:
@@ -320,6 +338,7 @@ class MultiTranslationJob:
         self.out = None
         self.safe = None
         self.ai_dir = None
+        self.json_originals = {}
         self.translated_parts = [None] * len(items)
         self.original_chunks = [None] * len(items)
         self.remaining = len(items)
@@ -362,6 +381,7 @@ async def run_multi_translation_batch(
         job.out = out
         job.safe = safe
         job.ai_dir = ai_dir
+        job.json_originals = load_json_originals(job.json_path) if any(it.check_disk_cache for it in job.items) else {}
         batch_targets.append(ai_dir)
 
         job_retry_config = {
@@ -421,6 +441,10 @@ async def run_multi_translation_batch(
 
     async def finalize_job(job):
         async with finalize_lock:
+            edited = apply_chunk_file_edits(job.ai_dir, job.items, job.translated_parts)
+            if edited and log_callback and not (check_i and check_i()):
+                log_callback(f'[{job.title}] 번역 중에 수정된 청크 {edited}개를 반영해 저장합니다.')
+
             json_saved = False
             try:
                 save_translation_json(
@@ -431,7 +455,8 @@ async def run_multi_translation_batch(
                     job.json_path,
                     raw=job.raw,
                     br_start=first_br,
-                    thinking_budget=first_tb
+                    thinking_budget=first_tb,
+                    backup_dir=job.ai_dir
                 )
                 json_saved = True
             except Exception as e:
@@ -509,11 +534,10 @@ async def run_multi_translation_batch(
 
         file_path = f'{job.ai_dir}/{item.idx}.txt'
 
-        if item.check_disk_cache and os.path.exists(file_path):
+        if item.check_disk_cache:
             try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    saved_text = f.read()
-                if saved_text and not saved_text.startswith('[번역 실패'):
+                saved_text, stale_reason = check_cached_chunk(job.ai_dir, item.idx, item.orig_text, job.json_originals)
+                if saved_text:
                     if log_callback and not (check_i and check_i()):
                         log_callback(f'[{job.title}] [{g_idx} - {worker.model_name}] 이미 저장된 파일 존재 → 건너뜀')
                     if chunk_callback:
@@ -530,6 +554,8 @@ async def run_multi_translation_batch(
                     if should_finalize:
                         _schedule_finalize(job)
                     return
+                if stale_reason and log_callback and not (check_i and check_i()):
+                    log_callback(f'[{job.title}] [{g_idx} - {worker.model_name}] 기존 백업 파일을 쓰지 않음({stale_reason}) → 다시 번역')
             except Exception:
                 pass
 
@@ -581,6 +607,7 @@ async def run_multi_translation_batch(
             try:
                 with open(file_path, 'w', encoding='utf-8') as f:
                     f.write(result_text)
+                write_chunk_source(job.ai_dir, item.idx, item.orig_text)
             except Exception as save_err:
                 if log_callback and not (check_i and check_i()):
                     log_callback(f'[{job.title}] [{g_idx}번 청크] 파일 저장 실패: {save_err}')
@@ -635,10 +662,19 @@ error 청크 next
                 except Exception:
                     pass
             else:
-                result_text = item.source_text
+                fb = item.fallback_text
+                if isinstance(fb, str) and fb and not fb.startswith('[번역 실패'):
+                    result_text = fb
+                    keep_msg = f'[{job.title}] └ [{g_idx}번 청크] 기존 번역을 유지합니다.'
+                else:
+                    result_text = item.source_text
+                    keep_msg = f'[{job.title}] └ [{g_idx}번 청크] 기존 번역이 없어 원문을 넣습니다.'
+                if log_callback and not (check_i and check_i()):
+                    log_callback(keep_msg)
                 try:
                     with open(file_path, 'w', encoding='utf-8') as f_out:
                         f_out.write(result_text)
+                    write_chunk_source(job.ai_dir, item.idx, item.orig_text)
                 except Exception:
                     pass
                 async with lock:

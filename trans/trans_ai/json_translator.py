@@ -142,7 +142,8 @@ async def _TransAi_From_Json_async(
                 orig_text=orig_text,
                 check_disk_cache=False,
                 on_error='json',
-                log_extra=log_msg
+                log_extra=log_msg,
+                fallback_text=trans_text
             ))
         else:
             clean_trans = str(trans_text).replace("%'%", '"').replace('\\\n', '\n')

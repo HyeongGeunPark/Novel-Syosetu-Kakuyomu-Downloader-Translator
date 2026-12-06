@@ -388,7 +388,7 @@ class JapaneseCheckDialog(QDialog):
                 QMessageBox.information(
                     self,
                     "일본어 검사 완료",
-                    f"총 {count}개의 검출 블록이 성공적으로 수정 및 저장되었습니다.\n\nJSON 파일과 청크 파일이 갱신되었습니다."
+                    f"총 {count}개의 검출 블록이 성공적으로 수정 및 저장되었습니다.\n\nJSON 파일과 청크 파일이 갱신되었습니다. EPUB은 이어서 다시 만듭니다."
                 )
                 self.accept()
             else:

@@ -19,7 +19,7 @@ def JapaneseCheckCode(inspection_data: dict, log_data=None) -> bool:
 
     if not items:
         log_data("일본어가 검출된 항목 없음")
-        return True
+        return False
 
     log_data(f"총 {len(items)}개 항목에서 일본어가 검출")
 
@@ -58,12 +58,19 @@ def JapaneseCheckCode(inspection_data: dict, log_data=None) -> bool:
         if orig.endswith('\n') and not new_text.endswith('\n'):
             new_text += '\n'
 
+        if new_text == orig:
+            continue
+
         corrections.append({
             'chunk_key': item['chunk_key'],
             'start_line': item['start_line'],
             'end_line': item['end_line'],
             'new_text': new_text
         })
+
+    if not corrections:
+        log_data("바꿀 수 있는 항목이 없어 저장하지 않음")
+        return False
 
     try:
         log_data(f"파일({json_path})에 변경 사항 적용 중...")
