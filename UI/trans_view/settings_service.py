@@ -62,6 +62,7 @@ def load_app_settings(settings_panel, model_panel, status_callback, log_callback
 
     settings_panel.glossary_enabled = bool(data.get('translate_glossary_enabled', True))
     settings_panel.update_glossary_button()
+    settings_panel.batch_checkbox.setChecked(bool(data.get('translate_batch', False)))
 
     if model_panel.selected_models:
         model_panel.active_model_index = -1
@@ -159,7 +160,8 @@ def save_app_settings(settings_panel, model_panel, log_callback):
             'translate_isno_x': first['isno_x'],
             'translate_thinking_budget': first['thinking_budget'],
             'translate_max_chars': int(settings_panel.chars_combo.currentText()),
-            'translate_glossary_enabled': settings_panel.glossary_enabled
+            'translate_glossary_enabled': settings_panel.glossary_enabled,
+            'translate_batch': settings_panel.batch_enabled
         })
         data['dictionary'] = data.get('dictionary') if isinstance(data.get('dictionary'), dict) else {}
         data['pre'] = data.get('pre') if isinstance(data.get('pre'), dict) else {}

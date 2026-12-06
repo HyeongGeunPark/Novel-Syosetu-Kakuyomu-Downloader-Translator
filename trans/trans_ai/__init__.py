@@ -39,6 +39,15 @@ from .config import (
 from .novel_translator import TransAi_All, TransAi_Multi
 from .json_translator import TransAi_From_Json
 from .change_translator import Change_file
+from .batch_translator import (
+    BatchTransAi_All,
+    batch_unsupported_reason,
+    find_pending_manifest,
+    list_manifests,
+    fetch_manifest_server_status,
+    cancel_manifest,
+    delete_manifest
+)
 
 _CONFIG_VARS = {
     'API',

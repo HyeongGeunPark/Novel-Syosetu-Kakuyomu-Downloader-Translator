@@ -4,7 +4,7 @@ import os
 from typing import Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QTabWidget, QWidget, QLineEdit, QComboBox, QSizePolicy, QFileDialog, QMessageBox, QScrollArea, QFrame, QDialog
+    QTabWidget, QWidget, QLineEdit, QComboBox, QSizePolicy, QFileDialog, QMessageBox, QScrollArea, QFrame, QDialog, QCheckBox
 )
 from ai import AiRoute, AiTarget
 from system.load_save import load_data, save_data
@@ -54,6 +54,10 @@ class SettingsPanel(QTabWidget):
         self.addTab(tab, title)
         return tab, create_layout('v', (6, 8, 6, 6), 7, tab)
 
+    @property
+    def batch_enabled(self):
+        return self.batch_checkbox.isChecked()
+
     def init_tabs(self):
         tab, tl = self._tab('매개변수', 'no_back-tabParams')
         row = create_layout('h')
@@ -89,6 +93,16 @@ class SettingsPanel(QTabWidget):
         self.thinking_combo = create_combo(['기본값', 'minimal', 'low', 'medium', 'high', 'xhigh'], '기본값', self.notify_params_changed)
         grid.addWidget(self.thinking_combo, 3, 1, 1, 3)
         tl.addLayout(grid)
+
+        self.batch_checkbox = QCheckBox('배치로 번역 (Claude 전용 · 50% 할인 · 결과까지 보통 1시간 이내)')
+        self.batch_checkbox.setToolTip(
+            'Claude Message Batches로 번역합니다.\n'
+            '- TXT 파일 1개, Claude 모델 1개, 분할 시작 0일 때만 사용할 수 있습니다.\n'
+            '- 중지하면 결과를 기다리는 것만 멈추고, 배치는 서버에서 계속 실행됩니다. '
+            '같은 파일을 다시 시작하면 이어서 기다립니다.\n'
+            '- 실패하거나 거부된 청크는 배치가 끝난 뒤 실시간으로 번역합니다.'
+        )
+        tl.addWidget(self.batch_checkbox)
         tl.addStretch(1)
 
         tab, tl = self._tab('용어집', 'no_back-tabDict')

@@ -94,6 +94,7 @@ def data_clean(data: dict):
     d.get_data("translate_models", [])
     d.get_data("translate_br_start", 0)
     d.get_data("translate_glossary_enabled", True)
+    d.get_data("translate_batch", False)
     d.get_data("translate_isno_x", False)
     d.get_data("translate_thinking_budget", "기본값")
     d.get_data("ollama_url", "")

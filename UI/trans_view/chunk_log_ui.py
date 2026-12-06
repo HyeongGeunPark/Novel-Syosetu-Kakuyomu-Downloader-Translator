@@ -261,7 +261,7 @@ class ChunkCompareDialog(QDialog):
         self.result_edit.setObjectName("detail_description")
         self.result_edit.viewport().setStyleSheet("background: transparent;")
         self.result_edit.setPlainText(self.result_text)
-        if self.status in ("대기중", "진행중") and not self.result_text:
+        if self.status in ("대기중", "진행중", "배치 대기") and not self.result_text:
             self.result_edit.setPlaceholderText("아직 완료되지 않았습니다. 완료 후 결과를 확인하거나 수정할 수 있습니다.")
         right_lay.addWidget(self.result_edit, 1)
 
@@ -486,6 +486,8 @@ class ChunkCardWidget(QFrame):
             "진행중": "#8be9fd",
             "완료": "#50fa7b",
             "오류": "#ff5555",
+            "배치 대기": "#bd93f9",
+            "배치 제외": "#ffb86c",
         }
         fg = color_map.get(status, "#e0e0e0")
         self.status_lbl.setText(status)
@@ -575,6 +577,7 @@ class ChunkSessionWidget(QWidget):
         return card
 
     def set_chunks(self, chunks: List[Dict[str, Any]]):
+        old_logs = {idx: list(card._logs) for idx, card in self.cards.items() if card._logs}
         while self.cards_layout.count() > 1:
             item = self.cards_layout.takeAt(0)
             w = item.widget()
@@ -596,6 +599,8 @@ class ChunkSessionWidget(QWidget):
                 result_text=str(ch.get("result") or ""),
                 label=str(ch.get("label") or ""),
             )
+            for log_html in old_logs.get(idx, []):
+                card.append_log(log_html)
             self.cards[idx] = card
             self.cards_layout.insertWidget(self.cards_layout.count() - 1, card)
 
@@ -634,7 +639,14 @@ class ChunkSessionWidget(QWidget):
         done = sum(1 for c in self.cards.values() if c.status == "완료")
         running = sum(1 for c in self.cards.values() if c.status == "진행중")
         waiting = sum(1 for c in self.cards.values() if c.status == "대기중")
-        self.count_lbl.setText(f"완료 {done} · 진행중 {running} · 대기중 {waiting} / 총 {total}")
+        batch_waiting = sum(1 for c in self.cards.values() if c.status == "배치 대기")
+        batch_excluded = sum(1 for c in self.cards.values() if c.status == "배치 제외")
+        parts = [f"완료 {done}", f"진행중 {running}", f"대기중 {waiting}"]
+        if batch_waiting:
+            parts.append(f"배치 대기 {batch_waiting}")
+        if batch_excluded:
+            parts.append(f"배치 제외 {batch_excluded}")
+        self.count_lbl.setText(f"{' · '.join(parts)} / 총 {total}")
 
     def _persist_chunk_result(self, idx: int, new_text: str):
         chunk_meta = (self.session_context.get("chunk_metas") or {}).get(idx) or {}

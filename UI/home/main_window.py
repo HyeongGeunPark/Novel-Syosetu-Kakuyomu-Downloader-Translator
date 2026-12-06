@@ -249,6 +249,10 @@ class MainWindow(QMainWindow):
         self.check_all_fetched()
 
     def closeEvent(self, event):
+        for dlg in self.findChildren(trans_view.TranslateDialog):
+            if not dlg.close_for_quit():
+                event.ignore()
+                return
         thread_pyqt.STOP_CLICK = True
         self.click_watcher.stop()
         try:

@@ -132,7 +132,8 @@ class TranslateThread(QThread):
         isno_x,
         thinking_budget=None,
         ai_target=None,
-        session_id=None
+        session_id=None,
+        batch=None
     ):
         super().__init__()
         self.file_path = file_path
@@ -149,6 +150,7 @@ class TranslateThread(QThread):
         self.thinking_budget = thinking_budget
         self.ai_target = ai_target
         self.session_id = session_id
+        self.batch = batch
 
     def _run_auto_check_for_json(self, json_path):
         F = bool(json_path) and str(state.get("minedown_setting_auto_check", False)).lower() in ("true", "1")
@@ -195,10 +197,13 @@ class TranslateThread(QThread):
             self.log_changed.emit(f"동시 작업수: {self.max_concurrent}")
             self.log_changed.emit(f"청크 글자수: {self.max_chars}")
             self.log_changed.emit(f"추론: {self.thinking_budget}")
+            if self.batch is not None:
+                self.log_changed.emit("배치: 사용")
             self.log_changed.emit("번역 작업 시작")
             self.log_changed.emit("=" * 60)
             
             json = ""
+            error_holder = {}
 
             if is_multi:
                 file_entries = [
@@ -271,8 +276,7 @@ class TranslateThread(QThread):
                     result = f"{ff}\n{s}\n(raw)\n+---+\n"
                     text = result + text
 
-                json = trans_ai.TransAi_All(
-                    text,
+                all_kwargs = dict(
                     max_chars=self.max_chars,
                     model_name=self.model_name,
                     rpm=self.rpm,
@@ -290,6 +294,32 @@ class TranslateThread(QThread):
                     session_id=self.session_id,
                     chunk_callback=self.chunk_changed.emit
                 )
+                if self.batch is not None:
+                    self.log_changed.emit("배치 모드로 번역합니다 (Claude Message Batches)")
+                    batch_opts = {k: v for k, v in self.batch.items() if k != "error_holder"}
+                    json = trans_ai.BatchTransAi_All(
+                        text,
+                        source_path=self.file_path,
+                        error_holder=error_holder,
+                        **all_kwargs,
+                        **batch_opts
+                    )
+                else:
+                    json = trans_ai.TransAi_All(text, **all_kwargs)
+
+            force_stopped = False
+            try:
+                force_stopped = bool(self.check_i and self.check_i())
+            except Exception:
+                pass
+            if not is_multi and json == "" and not self.check() and not force_stopped:
+                message = error_holder.get("message") or "번역을 끝내지 못했습니다. 로그를 확인하세요."
+                self.log_changed.emit("=" * 60)
+                self.log_changed.emit("번역 실패")
+                self.log_changed.emit(message)
+                self.log_changed.emit("=" * 60)
+                self.finished_signal.emit(False, message, "")
+                return
 
             if not self.check():
                 if not is_multi and json != "":
@@ -340,8 +370,9 @@ class GlossaryExtractThread(QThread):
     log_signal = Signal(str)
     chunk_signal = Signal(dict)
     finished_signal = Signal(dict, str)
+    phase_signal = Signal(str)
 
-    def __init__(self, all_text, paserent, chunk, model, rpm, parent=None, ai_target=None, session_id=None, check=None, concurrency=1):
+    def __init__(self, all_text, paserent, chunk, model, rpm, parent=None, ai_target=None, session_id=None, check=None, concurrency=1, use_batch=False, batch_context=None):
         super().__init__(parent)
         self.all_text = all_text
         self.paserent = paserent
@@ -352,6 +383,8 @@ class GlossaryExtractThread(QThread):
         self.session_id = session_id
         self.check = check
         self.concurrency = concurrency
+        self.use_batch = use_batch
+        self.batch_context = batch_context
 
     def run(self):
         try:
@@ -360,6 +393,7 @@ class GlossaryExtractThread(QThread):
 
             self.log_signal.emit(
                 f"AI 용어집 분석 시작 / 분석 비율: {self.paserent}% / 청크: {self.chunk}"
+                + (" / 배치: 사용" if self.use_batch else "")
             )
 
             result = trans_ai.extract_glossary(
@@ -373,7 +407,10 @@ class GlossaryExtractThread(QThread):
                 session_id=self.session_id,
                 check=self.check,
                 chunk_callback=self.chunk_signal.emit,
-                concurrency=self.concurrency
+                concurrency=self.concurrency,
+                use_batch=self.use_batch,
+                batch_context=self.batch_context,
+                phase_callback=self.phase_signal.emit
             )
 
             if not isinstance(result, dict):

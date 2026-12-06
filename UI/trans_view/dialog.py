@@ -3,17 +3,19 @@ import uuid
 from PySide6.QtCore import Qt
 from ai.models.playground import PlaygroundModel
 from PySide6.QtWidgets import (
-    QDialog, QWidget, QSizePolicy, QProgressBar, QMessageBox
+    QDialog, QWidget, QSizePolicy, QProgressBar, QMessageBox, QLabel, QVBoxLayout
 )
 
 from system.data import open_folder, load_data, save_data
 from main.thread_pyqt import TranslateThread, trans_ai
 from glossary.trans_glossary import DictionaryDialog
+from glossary.glossary_jobs import GlossaryJobManager, REALTIME
 from .model_utils import TARGET_NAMES
 
 from .elided_label import ElidedLabel
 from .ui_factory import create_layout, create_button, create_label
 from .log_panel import LogPanel
+from .batch_jobs_dialog import BatchJobsDialog, STATUS_TEXT as BATCH_STATUS_TEXT
 from .file_panel import FilePanel
 from .model_panel import ModelPanel
 from .settings_panel import SettingsPanel
@@ -37,6 +39,7 @@ class TranslateDialog(QDialog):
         self.dict_dialogs = {}
         self.thread = None
         self.current_run_id = None
+        self.glossary_jobs = GlossaryJobManager(self)
 
         self.setWindowTitle('AI 번역')
         self.resize(1000, 750)
@@ -98,9 +101,27 @@ class TranslateDialog(QDialog):
 
         self.start_btn = create_button('번역 시작', self.start_translate, 'primaryBtn', 42)
         self.start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        root.addWidget(self.start_btn)
+        self.batch_jobs_btn = create_button('배치 작업', self.open_batch_jobs, 'secondaryBtn', 42, 110)
+        self.batch_jobs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.batch_jobs_dialog = None
+        start_row = create_layout('h', spacing=8)
+        start_row.addWidget(self.start_btn, 1)
+        start_row.addWidget(self.batch_jobs_btn)
+        root.addLayout(start_row)
 
         self.apply_ui_style()
+
+    def open_batch_jobs(self):
+        dlg = self.batch_jobs_dialog
+        if dlg is None:
+            dlg = BatchJobsDialog(self, is_busy=lambda: self.is_trans or self.glossary_jobs.is_running())
+            dlg.finished.connect(lambda *_: setattr(self, 'batch_jobs_dialog', None))
+            self.batch_jobs_dialog = dlg
+        else:
+            dlg.reload()
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def connect_signals(self):
         self.model_panel.set_settings_panel(self.settings_panel)
@@ -118,6 +139,10 @@ class TranslateDialog(QDialog):
         self.model_panel.log_requested.connect(self.log_panel.add_log)
         self.settings_panel.log_requested.connect(self.log_panel.add_log)
         self.model_panel.status_requested.connect(self.status_label.setText)
+
+        self.glossary_jobs.log.connect(self.on_glossary_job_log)
+        self.glossary_jobs.chunk_event.connect(self.log_panel.handle_chunk_event)
+        self.glossary_jobs.finished.connect(self.on_glossary_job_finished)
 
     def apply_ui_style(self):
         self.setAutoFillBackground(False)
@@ -215,22 +240,31 @@ class TranslateDialog(QDialog):
         self.current_dictionary = dict(self.dictionaries_by_title.get(self.file_title, {}))
         self.settings_panel.set_dictionary_titles(titles_info, self.open_dictionary_dialog)
 
-    def open_dictionary_dialog(self, target_title=None):
+    def active_model_settings(self):
+        settings = {'model': '', 'rpm': 15, 'concurrency': 1, 'ai_target': trans_ai.AI_TARGET}
+        if 0 <= self.model_panel.active_model_index < len(self.model_panel.selected_models):
+            m = self.model_panel.selected_models[self.model_panel.active_model_index]
+            settings['model'] = m.get('model', '')
+            settings['rpm'] = int(m.get('rpm', 15))
+            settings['concurrency'] = int(m.get('concurrency', 1))
+            settings['ai_target'] = m.get('ai_target', trans_ai.AI_TARGET)
+        return settings
+
+    def source_path_for_title(self, title):
+        for e in self.file_entries:
+            if title and e.get('title') == title:
+                return e.get('path', '')
+        return self.file_path
+
+    def open_dictionary_dialog(self, target_title=None, source_path=None):
         title = self.file_title if (target_title is None or target_title is False) else target_title
         if not title:
             QMessageBox.warning(self, '알림', '먼저 번역할 파일을 선택하세요.\nTXT 파일은 첫 줄을 작품명으로 사용합니다.')
-            return
+            return None
 
-        model_name = ''
-        rpm = 15
-        concurrency = 1
-        ai_target = trans_ai.AI_TARGET
-        if 0 <= self.model_panel.active_model_index < len(self.model_panel.selected_models):
-            m = self.model_panel.selected_models[self.model_panel.active_model_index]
-            model_name = m.get('model', '')
-            rpm = int(m.get('rpm', 15))
-            concurrency = int(m.get('concurrency', 1))
-            ai_target = m.get('ai_target', trans_ai.AI_TARGET)
+        settings = self.active_model_settings()
+        if not source_path:
+            source_path = self.glossary_jobs.source_path(title) or self.source_path_for_title(title)
 
         try:
             old_dlg = self.dict_dialogs.get(title)
@@ -239,12 +273,20 @@ class TranslateDialog(QDialog):
                     if old_dlg.isVisible():
                         old_dlg.raise_()
                         old_dlg.activateWindow()
-                        return
+                        return old_dlg
                 except RuntimeError:
                     pass
 
-            cur_dict = dict(self.dictionaries_by_title.get(title, {}))
-            dialog = DictionaryDialog(self, title, cur_dict, model_name, rpm, ai_target=ai_target, concurrency=concurrency)
+            if title in self.dictionaries_by_title:
+                cur_dict = dict(self.dictionaries_by_title.get(title, {}))
+            else:
+                saved = (load_data() or {}).get('dictionary', {})
+                cur_dict = dict(saved.get(title, {})) if isinstance(saved, dict) and isinstance(saved.get(title), dict) else {}
+            dialog = DictionaryDialog(
+                self, title, cur_dict, settings['model'], settings['rpm'],
+                ai_target=settings['ai_target'], concurrency=settings['concurrency'],
+                source_path=source_path, job_manager=self.glossary_jobs
+            )
             dialog.setModal(False)
             dialog.setWindowModality(Qt.WindowModality.NonModal)
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
@@ -270,8 +312,102 @@ class TranslateDialog(QDialog):
             dialog.accepted.connect(_on_accepted)
             dialog.destroyed.connect(_on_destroyed)
             dialog.show()
+            return dialog
         except NameError:
+            return None
+
+    def on_glossary_job_log(self, title, text):
+        if len(self.glossary_jobs.titles()) > 1:
+            text = f"{title}: {text}"
+        self.log_panel.add_log(f"[AI 용어집] {text}")
+
+    def _open_dictionary_dialog_for(self, title):
+        dlg = self.dict_dialogs.get(title)
+        try:
+            if dlg is not None and dlg.isVisible():
+                return dlg
+        except RuntimeError:
             pass
+        return None
+
+    def on_glossary_job_finished(self, title, glossary, error, stopped, source_path):
+        if stopped:
+            self.log_panel.add_log(f"[AI 용어집] 추출을 중지했습니다: {title}")
+            return
+
+        dlg = self._open_dictionary_dialog_for(title)
+        if error:
+            self.log_panel.add_log(f"[AI 용어집] 추출 실패: {error}")
+            QMessageBox.critical(dlg or self, 'AI 용어집 오류', error)
+            return
+
+        if not glossary:
+            self.log_panel.add_log('[AI 용어집] 추출된 용어가 없습니다.')
+            QMessageBox.information(dlg or self, 'AI 용어집', '추출된 용어가 없습니다.')
+            return
+
+        if dlg is None:
+            dlg = self.open_dictionary_dialog(title, source_path=source_path or None)
+        if dlg is None:
+            self.log_panel.add_log(f"[AI 용어집] 용어집 창을 열지 못해 결과 {len(glossary)}개를 반영하지 못했습니다.")
+            return
+        try:
+            dlg.raise_()
+            dlg.activateWindow()
+        except RuntimeError:
+            pass
+        dlg.apply_ai_glossary(glossary)
+
+    def close_batch_jobs_dialog(self):
+        dlg = self.batch_jobs_dialog
+        self.batch_jobs_dialog = None
+        if dlg is None:
+            return
+        try:
+            dlg.close()
+        except RuntimeError:
+            pass
+
+    def confirm_close_glossary_jobs(self, wait_ms=10000):
+        jobs = self.glossary_jobs
+        if not jobs.is_running():
+            return True
+        if any(jobs.phase(t) == REALTIME for t in jobs.titles()):
+            answer = QMessageBox.question(
+                self, '용어집 추출 중',
+                '용어집 추출 중입니다. 중지하고 닫을까요?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+            if not jobs.is_running():
+                return True
+
+        jobs.stop_all(cancel_batch=False)
+        waiting = QDialog(self)
+        waiting.setWindowTitle('닫는 중…')
+        waiting.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        waiting.setModal(True)
+        lay = QVBoxLayout(waiting)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.addWidget(QLabel('AI 용어집 추출을 멈추는 중입니다.\n진행 중인 요청이 끝나면 닫힙니다.'))
+        waiting.show()
+        try:
+            done = jobs.shutdown(wait_ms)
+        finally:
+            waiting.hide()
+            waiting.deleteLater()
+        if not done:
+            self.log_panel.add_log('[AI 용어집] 진행 중인 요청이 아직 끝나지 않아, 끝나는 대로 정리합니다.')
+        return True
+
+    def close_for_quit(self):
+        self.close_batch_jobs_dialog()
+        if self.isVisible() and not self.close():
+            return False
+        # 종료할 때는 스레드가 끝날 때까지 기다려야 한다(실행 중인 QThread가 지워지면 프로그램이 중단된다).
+        return self.confirm_close_glossary_jobs(wait_ms=None)
 
     def load_settings(self):
         load_app_settings(
@@ -345,6 +481,76 @@ class TranslateDialog(QDialog):
                 dict_data = {}
             target_arg = self.file_path
 
+        batch_opts = None
+        if self.settings_panel.batch_enabled:
+            is_json = (not is_multi) and self.file_path.lower().endswith('.json')
+            reason = trans_ai.batch_unsupported_reason(model_names, ai_targets, br_starts, is_multi, is_json)
+            if reason:
+                answer = QMessageBox.question(
+                    self, '배치로 번역할 수 없음',
+                    f'{reason}\n\n배치 없이 실시간으로 번역할까요?'
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            else:
+                pending = trans_ai.find_pending_manifest(self.file_path, max_chars)
+                if pending:
+                    box = QMessageBox(self)
+                    box.setIcon(QMessageBox.Icon.Question)
+                    box.setWindowTitle('진행 중인 배치 발견')
+                    p_status = pending.get('status')
+                    lines = [
+                        '이 파일에 대해 아직 끝나지 않은 배치가 있습니다.\n',
+                        f"작품명: {pending.get('title', '')}",
+                        f"모델: {pending.get('model', '')}",
+                        f"청크 수: {pending.get('chunk_count', '')}",
+                        f"제출 시각: {pending.get('created_at', '')}",
+                        f"상태: {BATCH_STATUS_TEXT.get(p_status, str(p_status or ''))}",
+                    ]
+                    try:
+                        if int(pending.get('round') or 1) >= 2:
+                            lines.append(f"회차: {int(pending['round'])}")
+                    except (TypeError, ValueError):
+                        pass
+                    on_server = p_status not in ('retry_pending', 'applied')
+                    resume_label = '이어서 기다리기' if on_server else '이어서 진행'
+                    if p_status == 'retry_pending':
+                        resume_desc = '실패한 청크를 배치로 한 번 더 제출하고 결과를 받아 반영합니다.'
+                    elif p_status == 'applied':
+                        resume_desc = '배치 결과는 이미 반영했습니다. 남은 청크를 실시간으로 이어서 번역합니다.'
+                    else:
+                        resume_desc = '이 배치의 결과를 받아 반영합니다(이미 끝났으면 바로 반영).'
+                    lines += [
+                        '',
+                        f'- {resume_label}: {resume_desc}',
+                        '- 배치 취소 후 새로 제출: 진행 중이면 취소하고 새로 제출합니다. '
+                        '이미 끝난 배치면 취소하지 않고 결과를 반영한 뒤 남은 청크만 처리합니다.'
+                        if on_server else
+                        '- 배치 취소 후 새로 제출: 이 기록을 닫고 남은 청크를 새 배치로 제출합니다.',
+                        '- 배치 없이 실시간 번역: 이 배치는 서버에서 계속 처리되어 요금이 청구됩니다. '
+                        "쓰지 않을 배치라면 '배치 작업' 창에서 취소하세요."
+                        if on_server else
+                        '- 배치 없이 실시간 번역: 남은 청크를 실시간으로 번역합니다.',
+                    ]
+                    box.setText('\n'.join(lines))
+                    resume_btn = box.addButton(resume_label, QMessageBox.ButtonRole.AcceptRole)
+                    cancel_btn = box.addButton('배치 취소 후 새로 제출', QMessageBox.ButtonRole.DestructiveRole)
+                    realtime_btn = box.addButton('배치 없이 실시간 번역', QMessageBox.ButtonRole.ActionRole)
+                    box.addButton('취소', QMessageBox.ButtonRole.RejectRole)
+                    box.setDefaultButton(resume_btn)
+                    box.exec()
+                    clicked = box.clickedButton()
+                    if clicked is resume_btn:
+                        batch_opts = {'resume_manifest_path': pending['path']}
+                    elif clicked is cancel_btn:
+                        batch_opts = {'cancel_manifest_path': pending['path']}
+                    elif clicked is realtime_btn:
+                        batch_opts = None
+                    else:
+                        return
+                else:
+                    batch_opts = {}
+
         self.is_trans = True
         self.is_stop = False
         self.is_stop_i = False
@@ -372,6 +578,13 @@ class TranslateDialog(QDialog):
             self.log_panel.add_log(f"작품명: {self.file_title}")
         self.log_panel.add_log(f"청크 글자수: {max_chars}")
         self.log_panel.add_log('용어집: ' + ('활성' if self.settings_panel.glossary_enabled else '비활성'))
+        if batch_opts is not None:
+            if 'resume_manifest_path' in batch_opts:
+                self.log_panel.add_log('배치: 이전 배치 이어서 기다리기')
+            elif 'cancel_manifest_path' in batch_opts:
+                self.log_panel.add_log('배치: 이전 배치 취소 후 새로 제출')
+            else:
+                self.log_panel.add_log('배치: 새로 제출')
         self.log_panel.add_log('=' * 55)
 
         self.current_run_id = uuid.uuid4().hex[:10]
@@ -384,6 +597,7 @@ class TranslateDialog(QDialog):
             'br_start': br_starts,
             'isno_x': isno_xs,
             'thinking_budget': thinking_budgets,
+            'batch': batch_opts,
         }
 
         try:
@@ -476,7 +690,10 @@ class TranslateDialog(QDialog):
                 '현재 번역 작업 중 입니다.\n종료를 거부 합니다. 번역 중지 혹은 번역 완료 후 종료 해 주세요.'
             )
             event.ignore()
+        elif not self.confirm_close_glossary_jobs():
+            event.ignore()
         else:
+            self.close_batch_jobs_dialog()
             run_id = self.current_run_id
             self.current_run_id = None
             if run_id:

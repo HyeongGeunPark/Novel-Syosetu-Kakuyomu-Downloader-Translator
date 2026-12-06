@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+from typing import NamedTuple
 import down.down as down
 from trans.trans_ai_utils import (
     split_text_by_lines,
@@ -25,6 +26,42 @@ def _missing_key_targets(target_list):
         if name not in missing:
             missing.append(name)
     return missing
+
+
+class NovelInput(NamedTuple):
+    raw: bool
+    body: str
+    title: str
+    book_title: str
+    author: str
+    header: str
+
+
+def _resolve_novel_input(txt):
+    raw = detect_raw_text(txt)
+
+    if raw:
+        lines = txt.splitlines(keepends=True)
+        book_title = lines[0].strip() if len(lines) > 0 else '제목 미정'
+        author = lines[1].strip() if len(lines) > 1 else ''
+
+        raw_text, raw_title = prepare_raw_text(txt)
+        return NovelInput(True, raw_text, raw_title, book_title, author, '')
+
+    if '+---+' in txt:
+        split_pos = txt.find('+---+')
+        f = txt[:split_pos - 1]
+        g = txt[split_pos + 6:]
+    else:
+        f = '제목 미정'
+        g = txt
+
+    first_newline = f.find('\n')
+    if first_newline == -1:
+        t = f
+    else:
+        t = f[:first_newline] + '_' + f[first_newline + 1:]
+    return NovelInput(False, g, t, '', '', f)
 
 
 async def _translate_light_novel_async(
@@ -191,14 +228,11 @@ def TransAi_All(
     chunk_callback=None
 ):
     try:
-        raw = detect_raw_text(txt)
+        novel = _resolve_novel_input(txt)
 
-        if raw:
-            lines = txt.splitlines(keepends=True)
-            book_title = lines[0].strip() if len(lines) > 0 else '제목 미정'
-            author = lines[1].strip() if len(lines) > 1 else ''
-
-            raw_text, raw_title = prepare_raw_text(txt)
+        if novel.raw:
+            book_title, author = novel.book_title, novel.author
+            raw_text, raw_title = novel.body, novel.title
 
             if log_callback and not (check_i and check_i()):
                 log_callback(
@@ -248,20 +282,7 @@ def TransAi_All(
             return saved_json_path
 
         A = '_번역\n'
-
-        if '+---+' in txt:
-            split_pos = txt.find('+---+')
-            f = txt[:split_pos - 1]
-            g = txt[split_pos + 6:]
-        else:
-            f = '제목 미정'
-            g = txt
-
-        first_newline = f.find('\n')
-        if first_newline == -1:
-            t = f
-        else:
-            t = f[:first_newline] + '_' + f[first_newline + 1:]
+        f, g, t = novel.header, novel.body, novel.title
 
         if log_callback and not (check_i and check_i()):
             log_callback(

@@ -451,6 +451,30 @@ def _select_best_category(categories):
     )
 
 
+def _missing_api_key_name(target):
+    from trans.trans_ai.novel_translator import _missing_key_targets
+    return ", ".join(_missing_key_targets([target]))
+
+
+def _merge_round_outcomes(work, outcomes, glossary_raw_data):
+    failed_queue = []
+    for idx, chunk_text in work:
+        if idx not in outcomes:
+            continue
+        success, parsed_dict, is_censored = outcomes[idx]
+        if is_censored:
+            continue
+        if success and parsed_dict is not None:
+            for src, (tgt, cat) in parsed_dict.items():
+                if src not in glossary_raw_data:
+                    glossary_raw_data[src] = {"targets": [], "categories": []}
+                glossary_raw_data[src]["targets"].append(tgt)
+                glossary_raw_data[src]["categories"].append(cat)
+        else:
+            failed_queue.append((idx, chunk_text))
+    return failed_queue
+
+
 async def _extract_glossary_async(
     all_text,
     paserent,
@@ -464,8 +488,46 @@ async def _extract_glossary_async(
     check=None,
     chunk_callback=None,
     concurrency=1,
+    use_batch=False,
+    batch_context=None,
+    phase_callback=None,
 ):
-    if not all_text:
+    batch_context = batch_context or {}
+    resume_manifest = None
+    if use_batch and batch_context.get("resume_manifest_path"):
+        from glossary.glossary_batch import load_glossary_manifest, manifest_chunk_work, GlossaryBatchError
+        try:
+            resume_manifest = load_glossary_manifest(batch_context["resume_manifest_path"])
+        except Exception as e:
+            message = f"용어집 배치 추출을 멈췄습니다: 배치 기록을 읽지 못했습니다: {e}"
+            if log_callback:
+                log_callback(message)
+            raise GlossaryBatchError(message)
+        model = resume_manifest.get("model") or model
+        ai_target = AiTarget.CLAUDE
+
+    def phase(name):
+        if phase_callback:
+            try:
+                phase_callback(name)
+            except Exception:
+                pass
+
+    def mark_canceled_if_requested():
+        cancel_requested = batch_context.get("cancel_requested")
+        if not manifest_holder.get("path") or not cancel_requested:
+            return
+        if manifest_holder.get("cancel_failed"):
+            return
+        try:
+            wants = bool(cancel_requested())
+        except Exception:
+            wants = False
+        if wants:
+            from glossary.glossary_batch import mark_glossary_manifest_canceled
+            mark_glossary_manifest_canceled(manifest_holder["path"], "사용자가 배치를 취소했습니다.", log_callback)
+
+    if not all_text and resume_manifest is None:
         if log_callback:
             log_callback("용어집 추출 실패: 입력 텍스트가 비어있음")
         return {}
@@ -480,15 +542,31 @@ async def _extract_glossary_async(
     except (TypeError, ValueError):
         chunk_value = 5000
 
-    sample_text = _extract_glossary_sample(all_text, paserent_value)
-    if not sample_text:
-        return {}
+    if resume_manifest is not None:
+        chunks = [text for _, text in manifest_chunk_work(resume_manifest)]
+    else:
+        sample_text = _extract_glossary_sample(all_text, paserent_value)
+        if not sample_text:
+            return {}
 
-    chunks = _split_glossary_text(sample_text, chunk_value)
-    if not chunks:
-        return {}
+        chunks = _split_glossary_text(sample_text, chunk_value)
+        if not chunks:
+            return {}
 
     route, target, resolved_model = _get_route(model, ai_target)
+
+    missing_key = _missing_api_key_name(target)
+    if missing_key:
+        message = f"API 키가 설정되지 않았습니다. ({missing_key})"
+        if log_callback:
+            log_callback(f"에러: {message}")
+        raise RuntimeError(message)
+    if use_batch and int(target) != int(AiTarget.CLAUDE):
+        message = "배치 추출은 Claude 모델에서만 쓸 수 있습니다."
+        if log_callback:
+            log_callback(f"에러: {message}")
+        raise RuntimeError(message)
+
     total_chunks = len(chunks)
     if chunk_callback:
         chunk_callback({
@@ -521,11 +599,54 @@ async def _extract_glossary_async(
 
     glossary_raw_data = {}
 
-    for round_num in range(1, max_retries + 2):
+    first_round = 1
+    realtime_started = False
+    manifest_holder = {}
+    if use_batch and not (check and check()):
+        from glossary.glossary_batch import run_glossary_batch
+
+        if log_callback and resume_manifest is None:
+            log_callback("용어집 1차 추출 첫 회차를 Claude 배치로 보냅니다.")
+        batch_work = list(pending_queue)
+        record = None
+        if batch_context and resume_manifest is None:
+            record = {
+                "title": batch_context.get("title") or "",
+                "source_path": batch_context.get("source_path") or "",
+                "source_text": all_text,
+                "paserent": paserent_value,
+                "chunk_size": chunk_value,
+            }
+        batch_outcomes = await asyncio.to_thread(
+            run_glossary_batch,
+            batch_work,
+            total_chunks,
+            resolved_model,
+            session_id=session_id,
+            check=check,
+            log_callback=log_callback,
+            chunk_callback=chunk_callback,
+            chunk_session_id=session_id or f"glossary_{id(chunks)}",
+            record=record,
+            resume_manifest_path=batch_context.get("resume_manifest_path") if resume_manifest is not None else None,
+            cancel_requested=batch_context.get("cancel_requested"),
+            phase_callback=phase_callback,
+            manifest_holder=manifest_holder,
+        )
+        if batch_outcomes:
+            for idx, _ in batch_work:
+                batch_outcomes.setdefault(idx, (False, None, False))
+            pending_queue = _merge_round_outcomes(batch_work, batch_outcomes, glossary_raw_data)
+        first_round = 2
+
+    for round_num in range(first_round, max_retries + 2):
         if not pending_queue or (check and check()):
             break
 
-        failed_queue = []
+        if not realtime_started:
+            realtime_started = True
+            phase("realtime")
+
         if round_num > 1 and log_callback:
             log_callback(f"[재시도 {round_num - 1}] 남은 실패 청크 {len(pending_queue)}개 후순위 재시도 시작")
 
@@ -591,22 +712,14 @@ async def _extract_glossary_async(
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-        for idx, chunk_text in work:
-            if idx not in outcomes:
-                continue
-            success, parsed_dict, is_censored = outcomes[idx]
-            if is_censored:
-                continue
-            if success and parsed_dict is not None:
-                for src, (tgt, cat) in parsed_dict.items():
-                    if src not in glossary_raw_data:
-                        glossary_raw_data[src] = {"targets": [], "categories": []}
-                    glossary_raw_data[src]["targets"].append(tgt)
-                    glossary_raw_data[src]["categories"].append(cat)
-            else:
-                failed_queue.append((idx, chunk_text))
+        pending_queue = _merge_round_outcomes(work, outcomes, glossary_raw_data)
 
-        pending_queue = failed_queue
+    if check and check():
+        if log_callback:
+            log_callback("용어집 추출을 중지했습니다.")
+        mark_canceled_if_requested()
+        phase("done")
+        return {}
 
     if pending_queue and log_callback:
         log_callback(f"[경고] 최종적으로 {len(pending_queue)}개 청크가 처리되지 못했습니다.")
@@ -649,6 +762,10 @@ async def _extract_glossary_async(
             f"자동 탈락 {ignored_general + ignored_invalid}개"
         )
 
+    if not realtime_started and not (check and check()):
+        realtime_started = True
+        phase("realtime")
+
     if chunk_callback:
         chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": total_chunks + 1, "status": "진행중"})
 
@@ -670,6 +787,13 @@ async def _extract_glossary_async(
     if log_callback:
         log_callback(f"최종 용어집 확정: 총 {len(final_glossary)}개 (확정 {len(safe_glossary)}개 + 검증 통과 {len(filtered_terms)}개)")
 
+    if check and check():
+        mark_canceled_if_requested()
+    elif manifest_holder.get("path"):
+        from glossary.glossary_batch import mark_glossary_manifest_finished
+        mark_glossary_manifest_finished(manifest_holder["path"], log_callback)
+
+    phase("done")
     return final_glossary
 
 
@@ -685,6 +809,9 @@ def extract_glossary(
     check=None,
     chunk_callback=None,
     concurrency=1,
+    use_batch=False,
+    batch_context=None,
+    phase_callback=None,
 ):
     return asyncio.run(
         _extract_glossary_async(
@@ -699,5 +826,8 @@ def extract_glossary(
             check=check,
             chunk_callback=chunk_callback,
             concurrency=concurrency,
+            use_batch=use_batch,
+            batch_context=batch_context,
+            phase_callback=phase_callback,
         )
     )

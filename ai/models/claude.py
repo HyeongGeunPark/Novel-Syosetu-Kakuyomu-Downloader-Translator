@@ -1,6 +1,6 @@
 import asyncio
 import weakref
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import anthropic
 
@@ -25,6 +25,30 @@ TRANSLATE_INSTRUCTION = (
     "원문을 반복하지 말고 한국어 번역문만 출력하세요."
 )
 TRANSLATION_DEFAULT_EFFORT = "high"
+
+
+BATCH_TRANSIENT_ERROR_TYPES = ("api_error", "overloaded_error", "rate_limit_error", "timeout_error")
+
+
+class OutputTruncatedError(Exception):
+    pass
+
+
+def is_effort_request_error(text) -> bool:
+    low = str(text or "").lower()
+    return "effort" in low or "output_config" in low
+
+
+def classify_batch_failure(kind, detail="", has_effort=False, no_effort=False) -> str:
+    if kind == "canceled":
+        return "canceled"
+    if kind == "refusal":
+        return "realtime"
+    if kind == "request_error":
+        if has_effort and not no_effort and is_effort_request_error(detail):
+            return "effort"
+        return "fatal"
+    return "retry"
 
 
 def needs_translation_assist(model_name: str) -> bool:
@@ -177,10 +201,7 @@ class ClaudeModel(BaseAiModel):
         async with client.beta.messages.stream(**params) as stream:
             return await stream.get_final_message()
 
-    async def send_text(self, message: str, setting: Optional[Dict[str, Any]] = None) -> AiResponse:
-        setting = setting or {}
-        client = self.get_client(setting.get("api_key"))
-
+    def _build_params(self, message: str, setting: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         model_name = setting.get("model_name") or DEFAULT_MODEL
 
         source_text = setting.get("source_text")
@@ -194,8 +215,6 @@ class ClaudeModel(BaseAiModel):
             "model": model_name,
             "max_tokens": MAX_OUTPUT_TOKENS,
             "messages": [{"role": "user", "content": content}],
-            "betas": [FALLBACK_BETA],
-            "fallbacks": FALLBACKS,
         }
         system_instruction = setting.get("system_instruction")
         if system_instruction:
@@ -204,15 +223,26 @@ class ClaudeModel(BaseAiModel):
         effort = build_effort(setting.get("thinking_budget"))
         if effort is None and assist:
             effort = TRANSLATION_DEFAULT_EFFORT
+        if setting.get("no_effort"):
+            effort = None
         if effort:
             params["output_config"] = {"effort": effort}
+        return params, assist
+
+    async def send_text(self, message: str, setting: Optional[Dict[str, Any]] = None) -> AiResponse:
+        setting = setting or {}
+        client = self.get_client(setting.get("api_key"))
+
+        params, assist = self._build_params(message, setting)
+        params["betas"] = [FALLBACK_BETA]
+        params["fallbacks"] = FALLBACKS
 
         # temperature / top_p는 현재 API에서 400이므로 보내지 않는다. safety_settings는 Gemini 전용.
 
         try:
             message_obj = await self._stream_final(client, params)
         except anthropic.BadRequestError as e:
-            if "output_config" in params and "effort" in str(e).lower():
+            if "output_config" in params and is_effort_request_error(e):
                 params.pop("output_config")
                 message_obj = await self._stream_final(client, params)
             else:
@@ -221,10 +251,92 @@ class ClaudeModel(BaseAiModel):
         if message_obj.stop_reason == "refusal":
             return AiResponse(text="", raw_response=message_obj)
 
+        if message_obj.stop_reason == "max_tokens":
+            # 잘린 글을 돌려주면 번역 검증이 마지막 시도에서 줄 수 불일치를 받아들여 잘린 번역이 저장될 수 있다.
+            # 예외로 올리면 호출한 쪽의 재시도·분할(번역)이나 다음 회차 재시도(용어집)가 처리한다.
+            raise OutputTruncatedError(f"출력이 max_tokens({MAX_OUTPUT_TOKENS})에서 잘렸습니다.")
+
         text = "".join(block.text for block in message_obj.content if block.type == "text")
         if assist:
             text = strip_source_tags(text)
         return AiResponse(text=text, raw_response=message_obj)
+
+    def build_batch_request(self, custom_id: str, message: str, setting: Dict[str, Any]) -> Dict[str, Any]:
+        params, _ = self._build_params(message, setting or {})
+        return {"custom_id": custom_id, "params": params}
+
+    def submit_batch(self, requests: List[Dict[str, Any]], api_key: Optional[str] = None) -> str:
+        batch = self._get_sync_client(api_key).messages.batches.create(requests=requests)
+        return batch.id
+
+    def retrieve_batch(self, batch_id: str, api_key: Optional[str] = None) -> Dict[str, Any]:
+        batch = self._get_sync_client(api_key).messages.batches.retrieve(batch_id)
+        rc = batch.request_counts
+        return {
+            "status": batch.processing_status,
+            "counts": {
+                "processing": int(getattr(rc, "processing", 0) or 0),
+                "succeeded": int(getattr(rc, "succeeded", 0) or 0),
+                "errored": int(getattr(rc, "errored", 0) or 0),
+                "canceled": int(getattr(rc, "canceled", 0) or 0),
+                "expired": int(getattr(rc, "expired", 0) or 0),
+            },
+        }
+
+    def iter_batch_results(self, batch_id: str, api_key: Optional[str] = None) -> Iterator[Dict[str, Any]]:
+        client = self._get_sync_client(api_key)
+        for item in client.messages.batches.results(batch_id):
+            yield self._classify_batch_item(item)
+
+    @staticmethod
+    def _classify_batch_item(item: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "custom_id": item.custom_id, "kind": "errored", "text": "", "detail": "", "error_type": "",
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        }
+        result = item.result
+        rtype = getattr(result, "type", "")
+
+        if rtype == "succeeded":
+            msg = result.message
+            usage = getattr(msg, "usage", None)
+            out["usage"] = {
+                "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
+                "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
+            }
+            stop = getattr(msg, "stop_reason", None)
+            if stop == "refusal":
+                details = getattr(msg, "stop_details", None)
+                out["kind"] = "refusal"
+                out["detail"] = str(getattr(details, "category", None) or "refusal")
+            elif stop == "max_tokens":
+                out["kind"] = "max_tokens"
+                out["detail"] = "출력 잘림"
+            else:
+                text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
+                if needs_translation_assist(getattr(msg, "model", "")):
+                    text = strip_source_tags(text)
+                if text.strip():
+                    out["kind"] = "ok"
+                    out["text"] = text
+                else:
+                    out["kind"] = "empty"
+        elif rtype == "errored":
+            resp = getattr(result, "error", None)
+            err = getattr(resp, "error", None) or resp
+            etype = str(getattr(err, "type", None) or "error")
+            emsg = getattr(err, "message", None) or ""
+            out["kind"] = "errored" if etype in BATCH_TRANSIENT_ERROR_TYPES else "request_error"
+            out["error_type"] = etype
+            out["detail"] = f"{etype}: {emsg}"
+        elif rtype in ("canceled", "expired"):
+            out["kind"] = rtype
+        else:
+            out["detail"] = f"unknown result type: {rtype}"
+        return out
+
+    def cancel_batch(self, batch_id: str, api_key: Optional[str] = None) -> None:
+        self._get_sync_client(api_key).messages.batches.cancel(batch_id)
 
     def is_rate_limit_error(self, err: Exception) -> bool:
         if isinstance(err, anthropic.RateLimitError):

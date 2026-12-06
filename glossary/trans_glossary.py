@@ -1,25 +1,33 @@
 import os
 import json
-import uuid
-import threading
 from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QLineEdit, QPushButton, QLabel,
-    QDialog, QMessageBox, QComboBox, QScrollArea, QWidget
+    QDialog, QMessageBox, QComboBox, QScrollArea, QWidget, QCheckBox, QApplication
 )
 from PySide6.QtCore import Qt
 
 from ai import AiTarget
-from ai.models.playground import PlaygroundModel
 import trans.trans_ai.config as trans_config
-from main.thread_pyqt import GlossaryExtractThread
+from glossary.glossary_jobs import IDLE, BATCH, REALTIME, STOPPING
+
+PHASE_TEXT = {
+    BATCH: '배치 결과 기다리는 중',
+    REALTIME: '실시간 추출 중',
+    STOPPING: '중지 중…',
+}
+
+PENDING_STATUS_TEXT = {
+    'submitted': '진행 중(결과 대기)',
+    'ended': '끝남(결과 받기 전)',
+}
 
 
 class GlossaryAiDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, batch_available=False, batch_default=False):
         super().__init__(parent)
         self.setWindowTitle("AI 용어집 추가")
-        self.resize(420, 260)
-        self.setMinimumSize(380, 230)
+        self.resize(420, 300)
+        self.setMinimumSize(380, 270)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 20, 20, 20)
@@ -63,6 +71,21 @@ class GlossaryAiDialog(QDialog):
         chunk_layout.addWidget(self.chunk_combo, 1)
         layout.addLayout(chunk_layout)
 
+        self.batch_checkbox = QCheckBox("배치로 추출 (Claude 전용 · 50% 할인 · 보통 몇 분)")
+        if batch_available:
+            self.batch_checkbox.setChecked(bool(batch_default))
+            self.batch_checkbox.setToolTip(
+                '1차 추출의 첫 회차를 Claude Message Batches로 한 번에 보냅니다.\n'
+                '- 실패한 청크의 재시도와 2차 검증은 지금처럼 실시간으로 합니다.\n'
+                '- 용어집 창을 닫아도 추출은 계속됩니다. 결과를 기다리는 중에 중지하면\n'
+                '  배치를 취소할지 고를 수 있고, 취소하지 않은 배치는 나중에 이어서 받습니다.'
+            )
+        else:
+            self.batch_checkbox.setChecked(False)
+            self.batch_checkbox.setEnabled(False)
+            self.batch_checkbox.setToolTip('선택한 모델이 Claude 모델 하나일 때만 쓸 수 있습니다.')
+        layout.addWidget(self.batch_checkbox)
+
         layout.addStretch()
 
         button_layout = QHBoxLayout()
@@ -88,9 +111,13 @@ class GlossaryAiDialog(QDialog):
             self.chunk_combo.currentData()
         )
 
+    def use_batch(self):
+        return self.batch_checkbox.isEnabled() and self.batch_checkbox.isChecked()
+
 
 class DictionaryDialog(QDialog):
-    def __init__(self, parent=None, title='', dictionary=None, model=None, rpm=5, ai_target=None, concurrency=1):
+    def __init__(self, parent=None, title='', dictionary=None, model=None, rpm=5, ai_target=None, concurrency=1,
+                 source_path=None, job_manager=None):
         super().__init__(parent)
         self.title = title
         self.dictionary = dictionary if isinstance(dictionary, dict) else {}
@@ -99,15 +126,20 @@ class DictionaryDialog(QDialog):
         self.rpm = rpm
         self.concurrency = concurrency
         self.ai_target = trans_config.AI_TARGET if ai_target is None else ai_target
-        self.ai_glossary_thread = None
-        self.current_glossary_session_id = None
-        self._ai_glossary_cancelled = False
+        self.source_path = source_path if source_path is not None else getattr(parent, 'file_path', '')
+        self.job_manager = job_manager if job_manager is not None else getattr(parent, 'glossary_jobs', None)
+        self._ai_unsaved_rows = set()
+        self._pending_manifest = None
         self.setWindowTitle('용어집 설정')
         self.resize(620, 560)
         self.setMinimumSize(500, 450)
         self.setObjectName('dictionaryDialog')
         self.init_ui()
         self.load_dictionary()
+        if self.job_manager is not None:
+            self.job_manager.phase_changed.connect(self._on_job_phase_changed)
+        self.refresh_pending_manifest()
+        self.update_job_state()
 
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -145,6 +177,16 @@ class DictionaryDialog(QDialog):
         self.scroll.setWidget(self.container)
         layout.addWidget(self.scroll, 1)
 
+        self.job_status_label = QLabel('')
+        self.job_status_label.setWordWrap(True)
+        self.job_status_label.hide()
+        layout.addWidget(self.job_status_label)
+
+        self.pending_label = QLabel('')
+        self.pending_label.setWordWrap(True)
+        self.pending_label.hide()
+        layout.addWidget(self.pending_label)
+
         action_layout = QHBoxLayout()
         action_layout.setSpacing(7)
 
@@ -153,10 +195,10 @@ class DictionaryDialog(QDialog):
         add_btn.setMinimumHeight(36)
         add_btn.clicked.connect(lambda: self.add_row('', ''))
 
-        ai_add_btn = QPushButton('AI 용어집 추가')
-        ai_add_btn.setObjectName('dictionaryAdd')
-        ai_add_btn.setMinimumHeight(36)
-        ai_add_btn.clicked.connect(self.open_ai_glossary_dialog)
+        self.ai_add_btn = QPushButton('AI 용어집 추가')
+        self.ai_add_btn.setObjectName('dictionaryAdd')
+        self.ai_add_btn.setMinimumHeight(36)
+        self.ai_add_btn.clicked.connect(self.open_ai_glossary_dialog)
 
         clear_btn = QPushButton('전체 삭제')
         clear_btn.setObjectName('dictionaryAdd')
@@ -164,7 +206,7 @@ class DictionaryDialog(QDialog):
         clear_btn.clicked.connect(self.clear_all_rows)
 
         action_layout.addWidget(add_btn, 1)
-        action_layout.addWidget(ai_add_btn, 1)
+        action_layout.addWidget(self.ai_add_btn, 1)
         action_layout.addWidget(clear_btn, 1)
         layout.addLayout(action_layout)
 
@@ -231,10 +273,13 @@ class DictionaryDialog(QDialog):
         if not src and not dst:
             source_edit.setFocus()
 
+        return row_widget
+
     def remove_row(self, widget):
         for index, row in enumerate(self.rows):
             if row[0] is widget:
                 self.rows.pop(index)
+                self._ai_unsaved_rows.discard(widget)
                 widget.deleteLater()
                 self.update_count()
                 return
@@ -258,18 +303,20 @@ class DictionaryDialog(QDialog):
             widget.deleteLater()
 
         self.rows.clear()
+        self._ai_unsaved_rows.clear()
         self.update_count()
 
     def update_count(self):
         count = len(self.rows)
         self.count_label.setText(f'{count}개')
 
-    def read_source_text(self):
+    def _log(self, text):
         parent = self.parent()
-        if parent is None:
-            return ''
+        if hasattr(parent, 'log_panel'):
+            parent.log_panel.add_log(text)
 
-        path = getattr(parent, 'file_path', '')
+    def read_source_text(self):
+        path = self.source_path
         if not path or not os.path.exists(path):
             return ''
 
@@ -284,8 +331,7 @@ class DictionaryDialog(QDialog):
                 return self.extract_json_source_text(data)
 
         except Exception as e:
-            if hasattr(parent, 'log_panel'):
-                parent.log_panel.add_log(f"AI 용어집 원문 읽기 실패: {e}")
+            self._log(f"AI 용어집 원문 읽기 실패: {e}")
 
         return ''
 
@@ -340,9 +386,47 @@ class DictionaryDialog(QDialog):
             result[source] = target
 
         self.dictionary = result
+        self._ai_unsaved_rows.clear()
         self.accept()
 
+    def reject(self):
+        count = len(self._ai_unsaved_rows)
+        if count:
+            answer = QMessageBox.question(
+                self,
+                '용어집 닫기',
+                f'저장하지 않은 AI 용어 {count}개가 사라집니다. 닫을까요?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        super().reject()
+
     def open_ai_glossary_dialog(self):
+        mgr = self.job_manager
+        if mgr is None:
+            return
+
+        phase = mgr.phase(self.title)
+        if phase == STOPPING:
+            return
+        if phase != IDLE:
+            self.request_stop()
+            return
+
+        self.refresh_pending_manifest()
+        pending = self._pending_manifest
+        if pending:
+            choice = self._ask_pending_choice(pending)
+            if choice == 'resume':
+                self._start_resume(pending)
+                return
+            if choice != 'new':
+                return
+            if not self._cancel_pending(pending):
+                return
+
         parent = self.parent()
         if hasattr(parent, 'log_panel'):
             parent.log_panel.reset_time()
@@ -353,82 +437,225 @@ class DictionaryDialog(QDialog):
             QMessageBox.warning(self, '알림', '분석할 원문을 찾을 수 없습니다.')
             return
 
-        dialog = GlossaryAiDialog(self)
+        settings = self._current_model_settings()
+        batch_available = self._batch_available(settings)
+        batch_default = batch_available and bool(
+            getattr(getattr(parent, 'settings_panel', None), 'batch_enabled', False)
+        )
+        dialog = GlossaryAiDialog(self, batch_available=batch_available, batch_default=batch_default)
 
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
-        if self.ai_glossary_thread is not None and self.ai_glossary_thread.isRunning():
+        if mgr.is_running(self.title):
             return
 
         percent, chunk = dialog.get_values()
-        self._ai_glossary_cancelled = False
-        self.current_glossary_session_id = f"glossary_{uuid.uuid4().hex[:8]}"
-
-        self.ai_glossary_thread = GlossaryExtractThread(
-            all_text,
-            percent,
-            chunk,
-            self.model,
-            self.rpm,
-            self,
-            ai_target=self.ai_target,
-            session_id=self.current_glossary_session_id,
-            check=self.is_ai_glossary_cancelled,
-            concurrency=self.concurrency
+        mgr.start(
+            self.title, self.source_path, all_text, percent, chunk,
+            settings['model'], settings['rpm'], settings['ai_target'], settings['concurrency'],
+            dialog.use_batch()
         )
-        self.ai_glossary_thread.log_signal.connect(self.on_ai_glossary_log)
-        if hasattr(parent, 'log_panel'):
-            self.ai_glossary_thread.chunk_signal.connect(parent.log_panel.handle_chunk_event)
-        self.ai_glossary_thread.finished_signal.connect(self.on_ai_glossary_finished)
-        self.ai_glossary_thread.start()
 
-    def is_ai_glossary_cancelled(self):
-        return self._ai_glossary_cancelled
+    def _current_model_settings(self):
+        parent = self.parent()
+        getter = getattr(parent, 'active_model_settings', None)
+        settings = getter() if callable(getter) else None
+        if not settings:
+            settings = {
+                'model': self.model, 'rpm': self.rpm,
+                'ai_target': self.ai_target, 'concurrency': self.concurrency,
+            }
+        settings = dict(settings)
+        settings['model'] = settings.get('model') or trans_config.MODEL_NAME
+        if settings.get('ai_target') is None:
+            settings['ai_target'] = trans_config.AI_TARGET
+        return settings
 
-    def _stop_ai_glossary_thread(self):
-        self._ai_glossary_cancelled = True
-        sid = self.current_glossary_session_id
-        if sid:
-            threading.Thread(target=PlaygroundModel.force_stop_session, args=(sid,), daemon=True).start()
-        if self.ai_glossary_thread is not None and self.ai_glossary_thread.isRunning():
-            self.ai_glossary_thread.wait(3000)
+    def _batch_available(self, settings=None):
+        settings = settings or self._current_model_settings()
+        models = [m for m in str(settings.get('model') or '').split(',') if m.strip()]
+        try:
+            return len(models) == 1 and int(settings.get('ai_target')) == int(AiTarget.CLAUDE)
+        except (TypeError, ValueError):
+            return False
 
-    def reject(self):
-        self._stop_ai_glossary_thread()
-        super().reject()
+    def request_stop(self):
+        mgr = self.job_manager
+        phase = mgr.phase(self.title)
+        if phase == BATCH:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle('추출 중지')
+            box.setText(
+                '배치 결과를 기다리는 중입니다.\n\n'
+                "- 기다리기만 멈춤: 배치는 서버에서 계속 진행됩니다. 나중에 'AI 용어집 추가'를 누르면 이어서 받습니다.\n"
+                '- 배치 취소: 배치를 취소합니다. 아직 처리되지 않은 요청은 요금이 청구되지 않습니다.'
+            )
+            keep_btn = box.addButton('기다리기만 멈춤', QMessageBox.ButtonRole.AcceptRole)
+            cancel_btn = box.addButton('배치 취소', QMessageBox.ButtonRole.DestructiveRole)
+            wait_btn = box.addButton('계속 기다리기', QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(wait_btn)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is keep_btn:
+                mgr.stop(self.title, cancel_batch=False)
+            elif clicked is cancel_btn:
+                mgr.stop(self.title, cancel_batch=True)
+            return
 
-    def closeEvent(self, event):
-        self._stop_ai_glossary_thread()
-        super().closeEvent(event)
+        if phase == IDLE:
+            return
+        answer = QMessageBox.question(
+            self,
+            '추출 중지',
+            'AI 용어집 추출을 중지할까요?\n지금까지 추출한 용어는 추가되지 않습니다.',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            mgr.stop(self.title)
 
-    def on_ai_glossary_log(self, text):
+    def _ask_pending_choice(self, pending):
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle('진행 중인 AI 용어집 배치')
+        status = pending.get('status', '')
+        status_text = PENDING_STATUS_TEXT.get(status, str(status or ''))
+        try:
+            round_no = int(pending.get('round') or 1)
+        except (TypeError, ValueError):
+            round_no = 1
+        if round_no >= 2:
+            status_text += f" · {round_no}회차(실패한 청크 재시도)"
+        text = (
+            '이 작품에 아직 받지 않은 AI 용어집 배치가 있습니다.\n\n'
+            f"모델: {pending.get('model', '')}\n"
+            f"요청 수: {pending.get('chunk_count', '')}\n"
+            f"제출 시각: {_time_text(pending.get('created_at'))}\n"
+            f"상태: {status_text}"
+        )
+        if status == 'ended':
+            text += "\n\n서버 처리가 이미 끝났습니다. '이어서 받기'를 누르면 기다리지 않고 바로 결과를 받습니다."
+        if pending.get('source_changed'):
+            text += '\n\n제출한 뒤 원문이 바뀌었습니다. 이어서 받으면 예전 원문의 용어가 들어옵니다.'
+        box.setText(text)
+        resume_btn = box.addButton('이어서 받기', QMessageBox.ButtonRole.AcceptRole)
+        new_btn = box.addButton('배치 취소 후 새로 추출', QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton('취소', QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(resume_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is resume_btn:
+            return 'resume'
+        if clicked is new_btn:
+            return 'new'
+        return None
+
+    def _cancel_pending(self, pending):
+        from glossary import glossary_batch as gb
+        path = pending['path']
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            import trans.trans_ai as trans_ai
+            message = trans_ai.cancel_manifest(path)
+        except Exception as e:
+            message = f'배치를 취소하지 못했습니다: {e}'
+        finally:
+            QApplication.restoreOverrideCursor()
+        if message:
+            self._log(f"[AI 용어집] {message}")
+
+        try:
+            status = gb.glossary_manifest_status(path)
+        except Exception as e:
+            QMessageBox.warning(self, 'AI 용어집', f'배치 기록을 읽지 못했습니다: {e}')
+            return False
+
+        done = status not in ('submitted', 'ended')
+        if not done and status == 'ended':
+            answer = QMessageBox.question(
+                self,
+                'AI 용어집',
+                '이미 끝난 배치입니다(요금은 이미 청구되었습니다). 결과를 버리고 새로 추출할까요?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                done = gb.mark_glossary_manifest_canceled(path, '결과를 버리고 새로 추출했습니다.', self._log)
+                if not done:
+                    QMessageBox.warning(self, 'AI 용어집', '배치 기록을 바꾸지 못했습니다.')
+        elif not done:
+            QMessageBox.warning(self, 'AI 용어집', message or '배치를 취소하지 못했습니다.')
+
+        self.refresh_pending_manifest()
+        self.update_job_state()
+        return done
+
+    def _start_resume(self, pending):
         parent = self.parent()
         if hasattr(parent, 'log_panel'):
-            parent.log_panel.add_log(f"[AI 용어집] {text}")
+            parent.log_panel.reset_time()
+        settings = self._current_model_settings()
+        model = pending.get('model') or settings['model']
+        self.job_manager.start(
+            self.title, self.source_path, self.read_source_text(),
+            pending.get('paserent'), pending.get('chunk_size'),
+            model, settings['rpm'], int(AiTarget.CLAUDE), settings['concurrency'],
+            True, resume_manifest_path=pending['path']
+        )
 
-    def on_ai_glossary_finished(self, glossary, error):
-        parent = self.parent()
-        sid = self.current_glossary_session_id
-        self.current_glossary_session_id = None
-        if sid:
-            threading.Thread(target=PlaygroundModel.close_session, args=(sid,), daemon=True).start()
-
-        if self._ai_glossary_cancelled:
+    def refresh_pending_manifest(self):
+        self._pending_manifest = None
+        mgr = self.job_manager
+        if mgr is None or mgr.is_running(self.title) or not self.title:
             return
+        try:
+            from glossary.glossary_batch import find_pending_glossary_manifest
+            source_text = None
+            if self.source_path and not self.source_path.lower().endswith('.txt'):
+                source_text = self.read_source_text()
+            self._pending_manifest = find_pending_glossary_manifest(
+                self.title, self.source_path, source_text=source_text)
+        except Exception:
+            self._pending_manifest = None
 
-        if error:
-            if hasattr(parent, 'log_panel'):
-                parent.log_panel.add_log(f"[AI 용어집] 추출 실패: {error}")
-            QMessageBox.critical(self, 'AI 용어집 오류', error)
+    def update_job_state(self):
+        mgr = self.job_manager
+        phase = mgr.phase(self.title) if mgr is not None else IDLE
+
+        if phase == IDLE:
+            self.ai_add_btn.setText('AI 용어집 추가')
+            self.ai_add_btn.setEnabled(mgr is not None)
+        elif phase == STOPPING:
+            self.ai_add_btn.setText('중지 중…')
+            self.ai_add_btn.setEnabled(False)
+        else:
+            self.ai_add_btn.setText('추출 중지')
+            self.ai_add_btn.setEnabled(True)
+
+        status = PHASE_TEXT.get(phase, '')
+        self.job_status_label.setText(f"AI 용어집: {status}" if status else '')
+        self.job_status_label.setVisible(bool(status))
+
+        pending = self._pending_manifest if phase == IDLE else None
+        if pending:
+            text = (f"진행 중인 AI 용어집 배치가 있습니다 (제출 {_time_text(pending.get('created_at'))}). "
+                    "'AI 용어집 추가'를 누르면 이어서 받을 수 있습니다.")
+            if pending.get('source_changed'):
+                text += ' 원문이 바뀌었습니다.'
+            self.pending_label.setText(text)
+        self.pending_label.setVisible(bool(pending))
+
+    def _on_job_phase_changed(self, title, phase):
+        if title != self.title:
             return
+        if phase == IDLE:
+            self.refresh_pending_manifest()
+        self.update_job_state()
 
-        if not glossary:
-            if hasattr(parent, 'log_panel'):
-                parent.log_panel.add_log('[AI 용어집] 추출된 용어가 없습니다.')
-            QMessageBox.information(self, 'AI 용어집', '추출된 용어가 없습니다.')
-            return
-
+    def apply_ai_glossary(self, glossary):
+        existing = {source_edit.text().strip() for _, source_edit, _ in self.rows}
         added = 0
         skipped = 0
 
@@ -439,19 +666,24 @@ class DictionaryDialog(QDialog):
             if not source or not target:
                 continue
 
-            if source in self.dictionary:
+            if source in existing:
                 skipped += 1
                 continue
 
-            self.dictionary[source] = target
-            self.add_row(source, target)
+            widget = self.add_row(source, target)
+            self._ai_unsaved_rows.add(widget)
+            existing.add(source)
             added += 1
 
-        if hasattr(parent, 'log_panel'):
-            parent.log_panel.add_log(f"[AI 용어집] 추출 완료: {len(glossary)}개 / 추가: {added}개 / 기존 용어: {skipped}개")
+        self._log(f"[AI 용어집] 추출 완료: {len(glossary)}개 / 추가: {added}개 / 기존 용어: {skipped}개")
 
-        QMessageBox.information(
-            self,
-            'AI 용어집 완료',
-            f"AI 용어집 추출이 완료되었습니다.\n\n추출: {len(glossary)}개\n새로 추가: {added}개\n기존 용어: {skipped}개"
-        )
+        message = f"AI 용어집 추출이 완료되었습니다.\n\n추출: {len(glossary)}개\n새로 추가: {added}개\n기존 용어: {skipped}개"
+        if added:
+            message += "\n\n새로 추가한 용어는 '저장'을 눌러야 반영됩니다."
+        QMessageBox.information(self, 'AI 용어집 완료', message)
+        return added, skipped
+
+
+def _time_text(value):
+    text = str(value or '').replace('T', ' ')
+    return text[:16] if len(text) >= 16 else text
