@@ -240,6 +240,7 @@ class ApiManagerDialog(QDialog):
         data[idx_k] = self.selected_index
         data[single_k] = self.api_keys[self.selected_index] if (0 <= self.selected_index < len(self.api_keys)) else ""
         save_data(data)
+        trans_ai.load_target_pools(data)
         self.accept()
 
     def get_current_api_data(self):

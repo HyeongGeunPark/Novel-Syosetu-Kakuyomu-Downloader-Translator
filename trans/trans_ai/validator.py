@@ -7,6 +7,22 @@ from trans.trans_ai_utils import (
 from . import config
 
 
+LINE_COUNT_MIN_LINES = 10
+LINE_COUNT_MIN_DIFF = 3
+LINE_COUNT_DIFF_RATIO = 0.04
+
+
+def check_line_count(source_text, output_text):
+    src_lines = sum(1 for line in (source_text or '').splitlines() if line.strip())
+    if src_lines < LINE_COUNT_MIN_LINES:
+        return None
+    out_lines = sum(1 for line in (output_text or '').splitlines() if line.strip())
+    allowed = max(LINE_COUNT_MIN_DIFF, int(round(src_lines * LINE_COUNT_DIFF_RATIO)))
+    if abs(out_lines - src_lines) > allowed:
+        return f'줄 수 불일치 (원문 {src_lines}줄, 결과 {out_lines}줄)'
+    return None
+
+
 def get_ratio_thresholds(text_len):
     if text_len < 100:
         return 60.0, 5.0, 30.0

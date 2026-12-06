@@ -36,7 +36,7 @@ from trans.trans_ai_utils import (
 from . import config
 from .config import ForceStopException
 from .chunk_utils import _is_stopped, adjust_split_mid
-from .validator import validate_translation_ratios, reset_or_retry_censor
+from .validator import validate_translation_ratios, reset_or_retry_censor, check_line_count
 
 
 class _NullAsyncContext:
@@ -172,7 +172,7 @@ async def translate_chunk_safe_async(
             censored_label = '검열' if is_censored else ''
             prefix_log = f'[{chunk_idx} - {model_name}{(" - " + censored_label) if censored_label else ""}] [{depth}] [시도 {attempt}/{max_retries}]'
 
-        cur_used_key = config.API
+        cur_used_key = config.get_active_key(ai_target)
         response = None
 
         try:
@@ -185,7 +185,7 @@ async def translate_chunk_safe_async(
                         log_callback(f'{prefix_log} 중지: API 호출 직전 작업 중지')
                     return None, 0, True
 
-                cur_used_key = config.API
+                cur_used_key = config.get_active_key(ai_target)
 
                 system_prompt = _build_chunk_system_prompt(
                     current_chunk, masked_chunk, raw, expected_img_count,
@@ -202,7 +202,8 @@ async def translate_chunk_safe_async(
                     "safety_settings": safety_settings,
                     "thinking_budget": cur_thinking_budget,
                     "concurrency": concurrency,
-                    "session_id": session_id
+                    "session_id": session_id,
+                    "source_text": current_chunk
                 }
 
                 if log_callback and not (check_i and check_i()):
@@ -217,28 +218,28 @@ async def translate_chunk_safe_async(
                     raise ForceStopException()
                 except Exception as api_err:
                     _is_stopped(check, check_i)
-                    if int(ai_target) != int(AiTarget.PLAYGROUND) and config.ai_route.is_connection_error(api_err):
+                    if int(ai_target) != int(AiTarget.PLAYGROUND) and config.ai_route.is_connection_error(api_err, target=ai_target):
                         if log_callback and not (check_i and check_i()):
                             log_callback(f'{prefix_log} 알림: 세션 재연결 중...')
-                        config.ai_route.refresh_client(cur_used_key)
+                        config.ai_route.refresh_client(cur_used_key, target=ai_target)
                         continue
                     elif cur_thinking_budget is not None and any(kw in str(api_err).lower() for kw in ("thinking", "unsupported", "invalid argument")):
                         if log_callback and not (check_i and check_i()):
                             log_callback(f'{prefix_log} 알림: 모델이 해당 추론 설정을 미지원하여 제외 후 일반 모드로 재시도합니다.')
                         cur_thinking_budget = None
                         continue
-                    elif config.ai_route.is_rate_limit_error(api_err):
-                        delay = config.ai_route.extract_retry_delay(api_err)
+                    elif config.ai_route.is_rate_limit_error(api_err, target=ai_target):
+                        delay = config.ai_route.extract_retry_delay(api_err, target=ai_target)
                         if int(ai_target) in (int(AiTarget.PLAYGROUND), int(AiTarget.OLLAMA)):
                             if log_callback and not (check_i and check_i()):
                                 log_callback(f'{prefix_log} 경고: Rate Limit 감지 (대기 시간: {int(delay)}초) -> {int(delay)}초 대기 후 재시도')
                             await asyncio.sleep(delay)
                             attempt += 1
                             continue
-                        can_retry, new_idx, is_leader, wrapped = await config.switch_api_key_safe(cur_used_key, delay, log_callback)
+                        can_retry, new_idx, is_leader, wrapped = await config.switch_api_key_safe(cur_used_key, delay, log_callback, ai_target=ai_target)
                         if can_retry:
                             rate_limit_hits += 1
-                            unique_key_count = max(1, len(set(config.API_KEYS)))
+                            unique_key_count = max(1, len(set(config.get_target_keys(ai_target))))
                             if wrapped or rate_limit_hits >= unique_key_count:
                                 rate_limit_hits = 0
                                 attempt += 1
@@ -249,7 +250,7 @@ async def translate_chunk_safe_async(
                                 elif is_leader:
                                     log_callback(f'{prefix_log} 경고: Rate Limit 감지 -> 전체 API 키를 [{new_idx}]번으로 전환했습니다.')
                                 elif wrapped:
-                                    rem_sec = int(config.get_cooldown_remaining())
+                                    rem_sec = int(config.get_cooldown_remaining(ai_target))
                                     if rem_sec > 0:
                                         log_callback(f'{prefix_log} 경고: Rate Limit 감지 -> 쿨다운 대기({rem_sec}초) 적용 ([{new_idx}]번 키)')
                                     else:
@@ -321,6 +322,18 @@ async def translate_chunk_safe_async(
                             )
                         current_chunk, is_censored, censor_data, attempt = reset_or_retry_censor(masked_chunk, is_censored, attempt)
                         continue
+
+                # 마지막 시도에서는 불일치가 있어도 결과를 쓴다. 줄 수만으로 분할·원문 유지까지 가면
+                # 번역을 잃는데, 줄바꿈만 늘어난 정상 번역도 이 검사에 걸릴 수 있기 때문이다.
+                if not raw and not (is_censored and config.USE_ADVANCED_CENSOR):
+                    line_reason = check_line_count(masked_chunk, check_text)
+                    if line_reason and attempt < max_retries:
+                        if log_callback and not (check_i and check_i()):
+                            log_callback(f'{prefix_log} 경고: {line_reason} -> 재시도')
+                        current_chunk, is_censored, censor_data, attempt = reset_or_retry_censor(masked_chunk, is_censored, attempt)
+                        continue
+                    if line_reason and log_callback and not (check_i and check_i()):
+                        log_callback(f'{prefix_log} 경고: {line_reason} -> 마지막 시도라 결과를 그대로 사용')
 
                 success, jp_ratio, ko_ratio, min_ko_ratio, max_jp_ratio, line_ratio = validate_translation_ratios(
                     masked_chunk, check_text, raw
@@ -397,8 +410,8 @@ async def translate_chunk_safe_async(
                     log_callback(f'{prefix_log} 중지: 현재 API 요청 종료 후 중지')
                 return None, 0, True
 
-            if int(ai_target) != int(AiTarget.PLAYGROUND) and config.ai_route.is_connection_error(e):
-                config.ai_route.refresh_client(cur_used_key)
+            if int(ai_target) != int(AiTarget.PLAYGROUND) and config.ai_route.is_connection_error(e, target=ai_target):
+                config.ai_route.refresh_client(cur_used_key, target=ai_target)
                 if log_callback and not (check_i and check_i()):
                     log_callback(f'{prefix_log} 세션 재연결 완료 -> 재시도')
                 continue

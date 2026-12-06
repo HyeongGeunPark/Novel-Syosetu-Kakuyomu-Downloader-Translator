@@ -29,7 +29,11 @@ from .config import (
     refresh_client,
     rest,
     client,
-    extract_glossary
+    extract_glossary,
+    KEYLESS_TARGETS,
+    load_target_pools,
+    get_active_key,
+    get_target_keys
 )
 
 from .novel_translator import TransAi_All, TransAi_Multi

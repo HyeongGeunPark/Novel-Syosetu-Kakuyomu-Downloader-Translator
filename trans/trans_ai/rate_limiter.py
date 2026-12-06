@@ -5,7 +5,8 @@ from . import config
 
 
 class AsyncRateLimiter:
-    def __init__(self, rpm, burst=1):
+    def __init__(self, rpm, burst=1, ai_target=None):
+        self.ai_target = ai_target
         self.rpm = max(1, int(rpm))
         self.interval = 60.0 / self.rpm
         self.burst = max(1, int(burst))
@@ -29,7 +30,7 @@ class AsyncRateLimiter:
 
     async def wait(self):
         while True:
-            await config.wait_cooldown()
+            await config.wait_cooldown(self.ai_target)
 
             lock = self._get_lock()
             async with lock:
@@ -47,7 +48,7 @@ class AsyncRateLimiter:
             if sleep_duration > 0:
                 await asyncio.sleep(sleep_duration + (random.randrange(-5, 5) / 10))
 
-            if config.get_cooldown_remaining() <= 0:
+            if config.get_cooldown_remaining(self.ai_target) <= 0:
                 break
 
     def reset(self):

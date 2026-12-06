@@ -463,6 +463,7 @@ async def _extract_glossary_async(
     session_id=None,
     check=None,
     chunk_callback=None,
+    concurrency=1,
 ):
     if not all_text:
         if log_callback:
@@ -505,8 +506,15 @@ async def _extract_glossary_async(
                 for i, c in enumerate(chunks, 1)
             ] + [{"idx": total_chunks + 1, "label": "최종 검증", "source": "", "status": "대기중", "result": ""}],
         })
+    try:
+        worker_count = max(1, int(concurrency))
+    except (TypeError, ValueError):
+        worker_count = 1
+    if int(target) == int(AiTarget.PLAYGROUND):
+        worker_count = 1
+
     if log_callback:
-        log_callback(f"용어집 분석 시작: 총 {total_chunks}개 청크 (타깃: {target}, 모델: {resolved_model}, RPM: {RPM})")
+        log_callback(f"용어집 분석 시작: 총 {total_chunks}개 청크 (타깃: {target}, 모델: {resolved_model}, RPM: {RPM}, 동시 작업: {worker_count})")
 
     rate_limiter = AsyncRateLimiter(rpm=RPM)
     pending_queue = list(enumerate(chunks, 1))
@@ -521,44 +529,81 @@ async def _extract_glossary_async(
         if round_num > 1 and log_callback:
             log_callback(f"[재시도 {round_num - 1}] 남은 실패 청크 {len(pending_queue)}개 후순위 재시도 시작")
 
-        for idx, chunk_text in pending_queue:
-            if check and check():
-                break
-            if chunk_callback:
-                chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "진행중"})
-            if log_callback:
-                log_callback(f"[용어집 {idx}/{total_chunks}] 추출 요청 중...")
+        # 청크별 추출은 서로 독립이라 동시에 보내도 되지만, 결과를 합치는 순서는 청크 순서로 고정한다.
+        # (같은 용어의 번역어가 동률일 때 먼저 들어온 쪽이 이기므로, 도착 순서로 합치면 결과가 실행마다 달라진다.)
+        work = list(pending_queue)
+        outcomes = {}
+        cursor = 0
 
-            success, parsed_dict, is_censored = await _call_chunk_api_once(
-                chunk_text=chunk_text,
-                chunk_idx=idx,
-                total_chunks=total_chunks,
-                rate_limiter=rate_limiter,
-                log_callback=log_callback,
-                model=resolved_model,
-                ai_target=target,
-                session_id=session_id,
-                check=check,
-            )
+        async def chunk_worker():
+            nonlocal cursor
+            while True:
+                if check and check():
+                    return
+                if cursor >= len(work):
+                    return
+                idx, chunk_text = work[cursor]
+                cursor += 1
 
+                if chunk_callback:
+                    chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "진행중"})
+                if log_callback:
+                    log_callback(f"[용어집 {idx}/{total_chunks}] 추출 요청 중...")
+
+                try:
+                    success, parsed_dict, is_censored = await _call_chunk_api_once(
+                        chunk_text=chunk_text,
+                        chunk_idx=idx,
+                        total_chunks=total_chunks,
+                        rate_limiter=rate_limiter,
+                        log_callback=log_callback,
+                        model=resolved_model,
+                        ai_target=target,
+                        session_id=session_id,
+                        check=check,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    if log_callback:
+                        log_callback(f"[용어집 {idx}/{total_chunks}] 오류: {e}")
+                    success, parsed_dict, is_censored = False, None, False
+
+                outcomes[idx] = (success, parsed_dict, is_censored)
+
+                if is_censored:
+                    continue
+                if success and parsed_dict is not None:
+                    if chunk_callback:
+                        formatted_terms = "\n".join(f"{src} -> {tgt} ({cat})" for src, (tgt, cat) in parsed_dict.items())
+                        chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "완료", "result": formatted_terms})
+                    if log_callback:
+                        log_callback(f"[용어집 {idx}/{total_chunks}] {len(parsed_dict)}개 단어 추출 완료")
+                elif chunk_callback:
+                    chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "오류", "result": ""})
+
+        tasks = [asyncio.create_task(chunk_worker()) for _ in range(min(worker_count, len(work)))]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        for idx, chunk_text in work:
+            if idx not in outcomes:
+                continue
+            success, parsed_dict, is_censored = outcomes[idx]
             if is_censored:
                 continue
-
             if success and parsed_dict is not None:
-                if chunk_callback:
-                    formatted_terms = "\n".join(f"{src} -> {tgt} ({cat})" for src, (tgt, cat) in parsed_dict.items())
-                    chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "완료", "result": formatted_terms})
-                if log_callback:
-                    log_callback(f"[용어집 {idx}/{total_chunks}] {len(parsed_dict)}개 단어 추출 완료")
-
                 for src, (tgt, cat) in parsed_dict.items():
                     if src not in glossary_raw_data:
                         glossary_raw_data[src] = {"targets": [], "categories": []}
                     glossary_raw_data[src]["targets"].append(tgt)
                     glossary_raw_data[src]["categories"].append(cat)
             else:
-                if chunk_callback:
-                    chunk_callback({"type": "status", "session_id": session_id or f"glossary_{id(chunks)}", "idx": idx, "status": "오류", "result": ""})
                 failed_queue.append((idx, chunk_text))
 
         pending_queue = failed_queue
@@ -639,6 +684,7 @@ def extract_glossary(
     session_id=None,
     check=None,
     chunk_callback=None,
+    concurrency=1,
 ):
     return asyncio.run(
         _extract_glossary_async(
@@ -652,5 +698,6 @@ def extract_glossary(
             session_id=session_id,
             check=check,
             chunk_callback=chunk_callback,
+            concurrency=concurrency,
         )
     )

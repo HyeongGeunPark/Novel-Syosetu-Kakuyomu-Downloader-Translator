@@ -13,7 +13,18 @@ from .config import ForceStopException
 from .model_worker import _create_model_workers
 from .chunk_utils import repair_chunk_boundaries, _is_stopped
 from .pipeline import TranslationItem, MultiTranslationJob, run_translation_batch, run_multi_translation_batch
-import ai.targets as t
+
+
+def _missing_key_targets(target_list):
+    config.load_target_pools()
+    missing = []
+    for x in target_list:
+        if int(x) in config.KEYLESS_TARGETS or config.get_active_key(x):
+            continue
+        name = config.AiRoute.get_target_name(x)
+        if name not in missing:
+            missing.append(name)
+    return missing
 
 
 async def _translate_light_novel_async(
@@ -40,10 +51,10 @@ async def _translate_light_novel_async(
     target = config.AI_TARGET if ai_target is None else ai_target
 
     target_list = target if isinstance(target, (list, tuple)) else [target]
-    needs_api_key = any(int(x) not in (int(t.AiTarget.OLLAMA), int(t.AiTarget.PLAYGROUND)) for x in target_list)
-    if config.API == '' and needs_api_key:
+    missing = _missing_key_targets(target_list)
+    if missing:
         if log_callback:
-            log_callback('에러: API 키가 설정되지 않았습니다.')
+            log_callback(f'에러: API 키가 설정되지 않았습니다. ({", ".join(missing)})')
         return 'error', ''
 
     try:
@@ -340,10 +351,10 @@ async def _TransAi_Multi_async(
 
     target = config.AI_TARGET if ai_target is None else ai_target
     target_list = target if isinstance(target, (list, tuple)) else [target]
-    needs_api_key = any(int(x) not in (int(t.AiTarget.OLLAMA), int(t.AiTarget.PLAYGROUND)) for x in target_list)
-    if config.API == '' and needs_api_key:
+    missing = _missing_key_targets(target_list)
+    if missing:
         if log_callback:
-            log_callback('에러: API 키가 설정되지 않았습니다.')
+            log_callback(f'에러: API 키가 설정되지 않았습니다. ({", ".join(missing)})')
         return []
 
     try:

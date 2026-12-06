@@ -25,7 +25,7 @@ class ModelWorker:
         self.thinking_budget = thinking_budget
         self.ai_target = ai_target
         burst = self.max_concurrent if config.ONE_MAX else 1
-        self.rate_limiter = AsyncRateLimiter(self.rpm, burst=burst)
+        self.rate_limiter = AsyncRateLimiter(self.rpm, burst=burst, ai_target=ai_target)
         self._semaphore = None
         self._loop = None
 

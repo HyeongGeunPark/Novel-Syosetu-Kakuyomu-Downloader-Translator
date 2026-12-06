@@ -347,6 +347,8 @@ class SettingsPanel(QTabWidget):
 
         if target == AiRoute.DEFAULT_TARGET:
             trans_ai.set_api_keys(keys_val, idx)
+        else:
+            trans_ai.load_target_pools(data)
 
         self.update_api_status_display(target, len(keys_val), idx)
 

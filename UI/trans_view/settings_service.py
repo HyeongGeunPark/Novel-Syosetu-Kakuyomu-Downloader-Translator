@@ -139,6 +139,7 @@ def save_app_settings(settings_panel, model_panel, log_callback):
                 trans_ai.set_api_keys(keys_val, idx)
 
         save_data(data)
+        trans_ai.load_target_pools(data)
 
         configs = model_panel.get_model_configs()
         if not configs:

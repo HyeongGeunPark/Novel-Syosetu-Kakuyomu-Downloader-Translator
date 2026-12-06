@@ -4,6 +4,7 @@ import down.down as down
 from ai import AiTarget
 from trans.prompt_sanitizer import get_safety_settings
 from trans.trans_ai_utils import save_translation_json, save_translation_txt
+from . import config
 from .config import ForceStopException
 from .chunk_utils import _is_stopped, prepare_output_paths
 from .chunk_translator import translate_chunk_safe_async
@@ -41,6 +42,7 @@ async def run_translation_batch(
 ):
     out, safe, ai_dir = prepare_output_paths(title, max_chars)
     safety_settings = get_safety_settings()
+    config.load_target_pools()
 
     translated_parts = [None] * len(items)
     original_chunks = [None] * len(items)
@@ -337,6 +339,7 @@ async def run_multi_translation_batch(
     chunk_callback=None
 ):
     safety_settings = get_safety_settings()
+    config.load_target_pools()
     queue = asyncio.Queue()
 
     total_items = sum(len(job.items) for job in jobs)

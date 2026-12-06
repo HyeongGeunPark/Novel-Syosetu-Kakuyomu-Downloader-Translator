@@ -30,6 +30,11 @@ _cooldown_until = 0.0
 _switches_in_cycle = 0
 _last_switch_time = 0.0
 
+KEYLESS_TARGETS = (int(AiTarget.OLLAMA), int(AiTarget.PLAYGROUND))
+
+_TARGET_POOLS = {}
+_TARGET_SWITCH = {}
+
 ai_route = AiRoute(ai_target=AI_TARGET, api=API)
 
 
@@ -37,29 +42,105 @@ class ForceStopException(Exception):
     pass
 
 
-def _reset_switch_state():
+def _uses_own_pool(target) -> bool:
+    if target is None:
+        return False
+    target = int(target)
+    return target != int(AiRoute.DEFAULT_TARGET) and target not in KEYLESS_TARGETS
+
+
+def _target_switch_state(target: int) -> dict:
+    return _TARGET_SWITCH.setdefault(
+        int(target), {"cooldown_until": 0.0, "switches": 0, "last_switch": 0.0}
+    )
+
+
+def _reset_switch_state(target=None):
     global _cooldown_until, _switches_in_cycle, _last_switch_time
+    if _uses_own_pool(target):
+        _TARGET_SWITCH.pop(int(target), None)
+        return
     _cooldown_until = 0.0
     _switches_in_cycle = 0
     _last_switch_time = 0.0
 
 
-def set_cooldown(seconds: float):
+def set_cooldown(seconds: float, target=None):
     global _cooldown_until
-    _cooldown_until = max(_cooldown_until, time.time() + float(seconds))
+    until = time.time() + float(seconds)
+    if _uses_own_pool(target):
+        state = _target_switch_state(target)
+        state["cooldown_until"] = max(state["cooldown_until"], until)
+        return
+    _cooldown_until = max(_cooldown_until, until)
 
 
-def get_cooldown_remaining() -> float:
-    global _cooldown_until
+def get_cooldown_remaining(target=None) -> float:
+    if _uses_own_pool(target):
+        return max(0.0, _target_switch_state(target)["cooldown_until"] - time.time())
     return max(0.0, _cooldown_until - time.time())
 
 
-async def wait_cooldown():
+async def wait_cooldown(target=None):
     while True:
-        rem = get_cooldown_remaining()
+        rem = get_cooldown_remaining(target)
         if rem <= 0:
             break
         await asyncio.sleep(min(rem, 0.5))
+
+
+def _normalize_pool(raw_keys, single, raw_index):
+    if isinstance(raw_keys, list):
+        keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+    else:
+        keys = []
+
+    single = str(single or '').strip()
+    if not keys and single:
+        keys = [single]
+
+    try:
+        index = int(raw_index)
+    except (ValueError, TypeError):
+        index = 0
+    if not keys or index < 0 or index >= len(keys):
+        index = 0
+    return keys, index
+
+
+def load_target_pools(data=None):
+    if data is None:
+        data = load_data()
+    pools = {}
+    for target in AiRoute.TARGET_NAMES.keys():
+        if not _uses_own_pool(target):
+            continue
+        single_k, list_k, idx_k = AiRoute.get_storage_keys(target)
+        keys, index = _normalize_pool(data.get(list_k), data.get(single_k), data.get(idx_k))
+        pools[int(target)] = {"keys": keys, "index": index}
+    _TARGET_POOLS.clear()
+    _TARGET_POOLS.update(pools)
+
+
+def _get_target_pool(target: int) -> dict:
+    target = int(target)
+    if target not in _TARGET_POOLS:
+        load_target_pools()
+    return _TARGET_POOLS.setdefault(target, {"keys": [], "index": 0})
+
+
+def get_active_key(target=None) -> str:
+    if not _uses_own_pool(target):
+        return API
+    pool = _get_target_pool(target)
+    keys = pool["keys"]
+    return keys[pool["index"]] if keys else ''
+
+
+def get_target_keys(target=None) -> list:
+    if not _uses_own_pool(target):
+        return list(API_KEYS)
+    return list(_get_target_pool(target)["keys"])
 
 
 def _get_switch_lock():
@@ -151,8 +232,57 @@ def set_api_index(index):
     return True
 
 
-async def switch_api_key_safe(failed_key: str, wait_seconds: float = 0, log_callback=None):
+async def _switch_target_key_safe(target: int, failed_key: str, wait_seconds: float = 0):
+    target = int(target)
+    lock = _get_switch_lock()
+    async with lock:
+        pool = _get_target_pool(target)
+        keys = pool["keys"]
+        unique_keys = set(keys)
+        if len(unique_keys) <= 1:
+            return False, pool["index"], False, False
+
+        if get_cooldown_remaining(target) > 0:
+            return True, pool["index"], False, True
+
+        if keys[pool["index"]] != failed_key:
+            return True, pool["index"], False, False
+
+        state = _target_switch_state(target)
+        now = time.time()
+        cooldown_sec = float(wait_seconds) if wait_seconds and float(wait_seconds) > 0 else 5.0
+        if state["last_switch"] > 0 and (now - state["last_switch"]) > max(cooldown_sec, 60.0):
+            state["switches"] = 0
+        state["last_switch"] = now
+
+        next_index = pool["index"]
+        for _ in range(len(keys)):
+            next_index = (next_index + 1) % len(keys)
+            if keys[next_index] != failed_key:
+                break
+
+        state["switches"] += 1
+        wrapped = state["switches"] >= len(unique_keys)
+        if wrapped:
+            state["switches"] = 0
+            set_cooldown(cooldown_sec, target)
+
+        pool["index"] = next_index
+        single_k, list_k, idx_k = AiRoute.get_storage_keys(target)
+        data = load_data()
+        data[single_k] = keys[next_index]
+        data[list_k] = keys
+        data[idx_k] = next_index
+        save_data(data)
+
+        return True, next_index, True, wrapped
+
+
+async def switch_api_key_safe(failed_key: str, wait_seconds: float = 0, log_callback=None, ai_target=None):
     global API, API_KEYS, API_INDEX, _switches_in_cycle, _last_switch_time
+    if _uses_own_pool(ai_target):
+        return await _switch_target_key_safe(ai_target, failed_key, wait_seconds)
+
     lock = _get_switch_lock()
     async with lock:
         unique_keys = set(API_KEYS)
@@ -223,32 +353,13 @@ def rest():
     except (ValueError, TypeError):
         MAX_SPLIT_DEPTH = 4
     ONE_MAX = bool(data.get('ONE_MAX', False))
-    raw_keys = data.get('api_keys', [])
-    if isinstance(raw_keys, list):
-        API_KEYS = [str(k).strip() for k in raw_keys if str(k).strip()]
-    else:
-        API_KEYS = []
-
-    single_api = str(data.get('api', '')).strip()
-    if not API_KEYS and single_api:
-        API_KEYS = [single_api]
-
-    idx = data.get('api_index', 0)
-    try:
-        API_INDEX = int(idx)
-    except (ValueError, TypeError):
-        API_INDEX = 0
-
-    if API_KEYS:
-        if API_INDEX < 0 or API_INDEX >= len(API_KEYS):
-            API_INDEX = 0
-        API = API_KEYS[API_INDEX]
-    else:
-        API_INDEX = 0
-        API = single_api
+    API_KEYS, API_INDEX = _normalize_pool(data.get('api_keys', []), data.get('api', ''), data.get('api_index', 0))
+    API = API_KEYS[API_INDEX] if API_KEYS else ''
 
     ai_route.set_api(API)
     _reset_switch_state()
+    _TARGET_SWITCH.clear()
+    load_target_pools(data)
 
 
 rest()

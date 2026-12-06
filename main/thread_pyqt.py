@@ -341,7 +341,7 @@ class GlossaryExtractThread(QThread):
     chunk_signal = Signal(dict)
     finished_signal = Signal(dict, str)
 
-    def __init__(self, all_text, paserent, chunk, model, rpm, parent=None, ai_target=None, session_id=None, check=None):
+    def __init__(self, all_text, paserent, chunk, model, rpm, parent=None, ai_target=None, session_id=None, check=None, concurrency=1):
         super().__init__(parent)
         self.all_text = all_text
         self.paserent = paserent
@@ -351,6 +351,7 @@ class GlossaryExtractThread(QThread):
         self.ai_target = ai_target
         self.session_id = session_id
         self.check = check
+        self.concurrency = concurrency
 
     def run(self):
         try:
@@ -371,7 +372,8 @@ class GlossaryExtractThread(QThread):
                 ai_target=self.ai_target,
                 session_id=self.session_id,
                 check=self.check,
-                chunk_callback=self.chunk_signal.emit
+                chunk_callback=self.chunk_signal.emit,
+                concurrency=self.concurrency
             )
 
             if not isinstance(result, dict):

@@ -90,13 +90,14 @@ class GlossaryAiDialog(QDialog):
 
 
 class DictionaryDialog(QDialog):
-    def __init__(self, parent=None, title='', dictionary=None, model=None, rpm=5, ai_target=None):
+    def __init__(self, parent=None, title='', dictionary=None, model=None, rpm=5, ai_target=None, concurrency=1):
         super().__init__(parent)
         self.title = title
         self.dictionary = dictionary if isinstance(dictionary, dict) else {}
         self.rows = []
         self.model = model or trans_config.MODEL_NAME
         self.rpm = rpm
+        self.concurrency = concurrency
         self.ai_target = trans_config.AI_TARGET if ai_target is None else ai_target
         self.ai_glossary_thread = None
         self.current_glossary_session_id = None
@@ -373,7 +374,8 @@ class DictionaryDialog(QDialog):
             self,
             ai_target=self.ai_target,
             session_id=self.current_glossary_session_id,
-            check=self.is_ai_glossary_cancelled
+            check=self.is_ai_glossary_cancelled,
+            concurrency=self.concurrency
         )
         self.ai_glossary_thread.log_signal.connect(self.on_ai_glossary_log)
         if hasattr(parent, 'log_panel'):

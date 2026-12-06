@@ -133,8 +133,8 @@ class AiRoute(metaclass=_AiRouteMeta):
             return self._models[t]
         return self._models[AiRoute.DEFAULT_TARGET]
 
-    def refresh_client(self, api_key: Optional[str] = None, session_id: Optional[str] = None):
-        model = self.get_model()
+    def refresh_client(self, api_key: Optional[str] = None, session_id: Optional[str] = None, target: Optional[int] = None):
+        model = self.get_model(target)
         try:
             params = inspect.signature(model.refresh_client).parameters
             if "session_id" in params:
@@ -159,14 +159,14 @@ class AiRoute(metaclass=_AiRouteMeta):
     def send_text_sync(self, message: str, setting: Optional[Dict[str, Any]] = None) -> AiResponse:
         return asyncio.run(self.send_text(message, setting))
 
-    def is_rate_limit_error(self, err: Exception) -> bool:
-        return self.get_model().is_rate_limit_error(err)
+    def is_rate_limit_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_rate_limit_error(err)
 
-    def extract_retry_delay(self, err: Exception) -> float:
-        return self.get_model().extract_retry_delay(err)
+    def extract_retry_delay(self, err: Exception, target: Optional[int] = None) -> float:
+        return self.get_model(target).extract_retry_delay(err)
 
-    def is_connection_error(self, err: Exception) -> bool:
-        return self.get_model().is_connection_error(err)
+    def is_connection_error(self, err: Exception, target: Optional[int] = None) -> bool:
+        return self.get_model(target).is_connection_error(err)
     
     def SetLogin(self, api_key: Optional[str] = None, target: Optional[int] = None, **kwargs) -> bool:
         model = self.get_model(target)

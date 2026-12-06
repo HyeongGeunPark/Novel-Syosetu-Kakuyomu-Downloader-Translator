@@ -1,10 +1,14 @@
 from app_state import state
 
 import os
+import re
 import json
 from cryptography.fernet import Fernet
 
 from system.config import *
+
+DEFAULT_API_KEYS = ("api", "api_keys", "api_index")
+PROVIDER_API_KEY_PATTERN = re.compile(r"^api_(?:keys_|index_)?[a-z0-9_]+$")
 
 
 class Data_set:
@@ -92,6 +96,7 @@ def data_clean(data: dict):
     d.get_data("translate_glossary_enabled", True)
     d.get_data("translate_isno_x", False)
     d.get_data("translate_thinking_budget", "기본값")
+    d.get_data("ollama_url", "")
 
     d.set_src(DATA_FILE_EPUB)
     d.get_data("epub_data", {})
@@ -116,7 +121,15 @@ def data_clean(data: dict):
     d.get_data_api("api", KEY_FILE_PATH)
     d.get_data_api("api_keys", KEY_FILE_PATH)
     d.get_data("api_index", 0)
-    
+
+    for name in sorted(data.keys()):
+        if name in DEFAULT_API_KEYS or not PROVIDER_API_KEY_PATTERN.match(name):
+            continue
+        if name.startswith("api_index_"):
+            d.get_data(name, 0)
+        else:
+            d.get_data_api(name, KEY_FILE_PATH)
+
     d.set_src(DATA_FILE_RECOMMEND)
     d.get_data("recommend_excluded", {})
 
