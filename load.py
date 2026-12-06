@@ -6,7 +6,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
-GITHUB_RELEASE_URL = "https://api.github.com/repos/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases/latest"
+GITHUB_RELEASE_URL = "https://api.github.com/repos/HyeongGeunPark/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases/latest"
 TARGET_EXE = "MineDownloader.exe"
 
 THEME_CONFIG = {
