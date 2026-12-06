@@ -1,3 +1,52 @@
+> [!NOTE]
+> 이 저장소는 [Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator](https://github.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator)의 **비공식 포크**입니다.
+> 원본 프로그램과 공식 배포판은 위 링크에서 받을 수 있습니다.
+
+## 이 포크에 대해
+
+원본 v1.10.5를 바탕으로 Claude 번역을 추가하고, 번역 주변의 오류 몇 가지를 고친 개인 포크입니다.
+
+### 원본과 다른 점
+
+* **Claude(Anthropic API) 번역**: 번역과 AI 용어집 추출에 Claude 모델을 쓸 수 있습니다. 키는 Gemini 키와 따로 등록합니다.
+* **배치 번역(Message Batches)**: 단일 TXT 번역과 AI 용어집 추출을 배치로 제출할 수 있습니다. 결과가 바로 오지 않는 대신 요금이 절반이고, 프로그램을 껐다 켜도 이어서 받을 수 있습니다.
+* **AI 용어집 실시간 추출의 동시 요청**: 배치를 쓰지 않을 때도 모델의 '동시 작업' 설정만큼 청크를 한꺼번에 요청합니다(원본은 하나씩 요청). Gemini 등 다른 공급자에도 적용됩니다.
+* **번역 검증**: 번역 결과의 줄 수가 원문과 크게 다르면 다시 시도합니다.
+* **오류 수정**: EPUB을 다시 만들 때 번역이 줄어들거나 원문이 덮이던 문제, 원문이 바뀐 뒤 옛 백업을 재사용하던 문제 등을 고쳤습니다.
+
+### 받는 방법
+
+* **EXE**: [이 저장소의 Releases](https://github.com/HyeongGeunPark/Novel-Syosetu-Kakuyomu-Downloader-Translator/releases/latest)에서 받습니다. 프로그램을 시작할 때의 자동 업데이트도 이 저장소의 릴리스를 확인합니다.
+* **소스**: 아래 본문의 '설치 및 실행'을 따르되, 저장소를 받는 명령만 다음으로 바꿉니다.
+
+```bash
+git clone https://github.com/HyeongGeunPark/Novel-Syosetu-Kakuyomu-Downloader-Translator.git
+cd Novel-Syosetu-Kakuyomu-Downloader-Translator
+```
+
+### 원본으로 연결되는 곳
+
+> [!WARNING]
+> 원본의 README 본문과 프로그램 화면을 그대로 두었기 때문에, 아래 항목은 이 포크가 아니라 **원본 저장소**로 연결됩니다.
+> 원본 배포판에는 위 변경이 들어 있지 않습니다.
+
+| 위치 | 항목 | 연결되는 곳 |
+| --- | --- | --- |
+| 아래 README 본문 | 맨 위의 배지, **Download Latest Version** 버튼 | 원본의 릴리스 |
+| 아래 README 본문 | '설치 및 실행'의 `git clone` 주소 | 원본 저장소 |
+| 아래 README 본문 | **의견 보내기** 버튼, 맨 아래의 Releases · Feedback · GitHub 링크 | 원본의 의견 페이지와 저장소 |
+| 프로그램 | 환경 설정 → 정보 탭의 **의견 보내기**, **릴리즈**, **GitHub** 버튼 | 원본의 의견 페이지와 저장소 |
+
+위 변경에서 생긴 문제는 원본과 무관합니다. 원본 쪽이 아니라 이 저장소의 Issues에 남겨 주세요.
+
+### 라이선스
+
+원본과 같은 [MIT 라이선스](LICENSE)를 따릅니다. 원본의 저작권 표시는 그대로 둡니다.
+
+---
+
+아래는 원본 README입니다.
+
 <div align="center">
 
 <img src="https://raw.githubusercontent.com/Minekmj/Novel-Syosetu-Kakuyomu-Downloader-Translator/refs/heads/main/main.ico?v=2" width="128" height="128">
